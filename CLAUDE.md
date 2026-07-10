@@ -1,0 +1,82 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this is
+
+`repowiki` is a single-file, zero-dependency Python CLI (stdlib + Python 3.10+ only) that generates a
+private per-repo Code Wiki: one Markdown page per module, an architecture overview page, Mermaid
+diagrams, and a static viewer, all under `.repowiki/` of the *target* repo. There is no build system,
+no test suite, no dependency manifest, and no CI. `repowiki.py` is the entire product; `repowiki-plugin.zip`
+is a packaged Claude Code plugin that vendors a copy of the same script.
+
+## Running it
+
+```bash
+python3 repowiki.py init                        # writes .repowiki/config.json
+python3 repowiki.py generate --backend mock     # exercise the full pipeline with no LLM calls
+python3 repowiki.py generate                    # real run (needs `claude` on PATH)
+python3 repowiki.py status                      # which modules are stale (free, no LLM)
+python3 repowiki.py serve --port 8151
+python3 repowiki.py chat "how does X work?"
+```
+
+`--repo <path>` targets a different repository; every command resolves to that repo's git root first.
+
+`--backend mock` is the closest thing to a test harness: it substitutes `run_mock()` for the LLM and
+lets you verify module grouping, hashing, state, manifest, and viewer output end to end. Run it against
+a scratch repo, not this one, if you don't want `.repowiki/` written here.
+
+## Architecture
+
+The pipeline in `repowiki.py` is a straight line, and each stage is one function worth knowing:
+
+1. **`list_files`** — `git ls-files` (fallback: `os.walk`), filtered by the `include`/`exclude` globs.
+2. **`group_modules`** — recursive `bucket()` splits directories into modules; a directory over
+   `max_module_files` is split into its subdirectories, with loose files staying at the parent level.
+   Module names are directory paths (`services/billing`), or the literal `(root)`. `Module.page_id`
+   slugifies the name into the `.md` filename — module name and page id are *not* interchangeable and
+   the CLI's `--module` flag always wants the name.
+3. **`git_hash_of`** — content hash from `git ls-files -s` blob hashes plus `git diff` (so a dirty
+   working tree marks a module stale). This is the incrementality mechanism: only stale modules get
+   regenerated, which is what makes the tool viable on a monorepo.
+4. **`call_llm`** dispatches to one of four backends: `claude` (agentic — the prompt names the files
+   and the subprocess `claude -p` explores them itself with Read/Glob/Grep, so module size barely
+   matters), `claude-context` (same CLI but file contents inlined, no tool use), `api` (direct Messages
+   API, needs `ANTHROPIC_API_KEY`), `mock`. Modules generate in parallel via `ThreadPoolExecutor`.
+5. **Overview pass** — every page embeds a `<!--SUMMARY-->…<!--/SUMMARY-->` block. `extract_summary`
+   pulls it into `state.json`, and those summaries are the sole input to `OVERVIEW_PROMPT`. A page
+   without that block degrades the front page, so the prompts must keep demanding it.
+6. **`write_manifest` + `write_viewer`** — `manifest.json` carries the page list *and* the full repo
+   file list, which is how the viewer knows to turn a backticked path into a `/src/` source-browser
+   link. `VIEWER_HTML` is a string constant rewritten on every commit; edit the constant, not the
+   generated file.
+
+State lives in `.repowiki/state.json` (`modules → {hash, page_id, summary, files, generated_at}`) and
+is the only thing standing between an incremental run and a full regeneration.
+
+### Two ways to drive generation
+
+- **Standalone**: `generate` shells out to `claude -p` per module.
+- **Plugin mode**: `plan` / `commit-page` / `overview-prompt` / `commit-overview` exist so an
+  *in-session* Claude Code agent is the generation engine instead. `plan` emits stale modules with
+  ready-made prompts as JSON; the agent writes each page and hands it back to `commit-page`, which does
+  the identical hashing/state/manifest/viewer bookkeeping. These commands must stay behaviorally
+  identical to the `generate` path — the two share `git_hash_of`, `extract_summary`, `write_manifest`,
+  and `write_viewer` for exactly that reason. Never nest `claude -p` inside a Claude Code session.
+
+The prompt constants (`MODULE_PROMPT_AGENT`, `MODULE_PROMPT_CONTEXT`, `OVERVIEW_PROMPT`, `CHAT_PROMPT`)
+are the real product surface. `MODULE_PROMPT_CONTEXT` is derived from `MODULE_PROMPT_AGENT` by a
+literal `.replace()` on an exact substring — editing that sentence in the agent prompt silently breaks
+the derivation, and `plan_cmd` also formats `MODULE_PROMPT_AGENT` directly, so any change to its
+placeholders (`{name}`, `{filelist}`, `{example}`) has to hold in three places.
+
+## The plugin
+
+`repowiki-plugin.zip` contains `repowiki-plugin/` with two skills:
+- `wiki` — drives `plan` → write pages → `commit-page` → `commit-overview`, spawning parallel subagents
+  for many modules.
+- `wiki-context` — instructs an agent to consult an existing `.repowiki/wiki/` before grepping cold.
+
+`skills/wiki/scripts/repowiki.py` is a byte-for-byte copy of the top-level `repowiki.py`. Any change to
+the CLI must be mirrored there and the zip rebuilt, or the plugin ships stale behavior.
