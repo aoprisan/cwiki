@@ -114,6 +114,14 @@ def save_state(root: Path, state: dict) -> None:
 # File discovery & module grouping
 # --------------------------------------------------------------------------
 
+def glob_match(path: str, pattern: str) -> bool:
+    """fnmatch against the path and its basename; a pattern with a directory
+    component also matches at any depth, so `node_modules/*` excludes nested
+    node_modules in a monorepo, not just the top-level one."""
+    return (fnmatch.fnmatch(path, pattern)
+            or fnmatch.fnmatch(Path(path).name, pattern)
+            or ("/" in pattern and fnmatch.fnmatch(path, "*/" + pattern)))
+
 def list_files(root: Path, cfg: dict) -> list[str]:
     try:
         out = subprocess.run(["git", "ls-files"], cwd=root, capture_output=True,
@@ -131,8 +139,7 @@ def list_files(root: Path, cfg: dict) -> list[str]:
         if cfg["include"]:
             if not any(fnmatch.fnmatch(f, g) for g in cfg["include"]):
                 return True
-        return any(fnmatch.fnmatch(f, g) or fnmatch.fnmatch(Path(f).name, g)
-                   for g in cfg["exclude"])
+        return any(glob_match(f, g) for g in cfg["exclude"])
 
     return sorted(f for f in files if not excluded(f))
 
@@ -506,12 +513,7 @@ def generate(root: Path, cfg: dict, full: bool, quiet: bool) -> None:
             fresh_names.add(mod.name)
 
     # prune modules that no longer exist
-    current = {m.name for m in modules}
-    for gone in [n for n in state["modules"] if n not in current]:
-        pid = state["modules"][gone].get("page_id")
-        if pid:
-            (wiki / f"{pid}.md").unlink(missing_ok=True)
-        del state["modules"][gone]
+    removed = prune_removed(root, state, modules)
 
     if not quiet:
         print(f"{len(modules)} modules, {len(stale)} stale, "
@@ -545,8 +547,9 @@ def generate(root: Path, cfg: dict, full: bool, quiet: bool) -> None:
             list(ex.map(work, stale))
 
     # Overview page: regenerate whenever anything changed (or missing).
+    # A removal alone stales it too — its module index must drop the entry.
     overview_path = wiki / "overview.md"
-    need_overview = bool(stale or full or not overview_path.exists())
+    need_overview = bool(stale or removed or full or not overview_path.exists())
     if need_overview and not errors:
         summaries = "\n".join(
             f"- **{name}**: {info.get('summary','(no summary)')}"
