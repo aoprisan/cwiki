@@ -15,9 +15,14 @@ you already have Read/Glob/Grep in this session. Never shell out to
 `claude -p` from inside a session; that is what the standalone tool does,
 not the plugin.
 
-Resolve the script path once at the start (call it `$RW` below):
-`<directory of this SKILL.md>/scripts/repowiki.py`, run with `python3`.
-Run all commands from the repository root.
+Run all commands from the repository root. Initialize the plugin script and a
+repo-local, ignored work directory once at the start:
+
+```bash
+RW="${CLAUDE_PLUGIN_ROOT}/skills/wiki/scripts/repowiki.py"
+WORK=".repowiki/tmp"
+mkdir -p "$WORK"
+```
 
 ## Workflow
 
@@ -26,7 +31,7 @@ Run all commands from the repository root.
 If `.repowiki/config.json` does not exist:
 
 ```bash
-python3 $RW init
+python3 "$RW" init
 ```
 
 Defaults are sane. For huge repos or unusual layouts, `exclude`/`include`
@@ -37,13 +42,14 @@ giant module, or hundreds of tiny ones).
 ### 2. Plan
 
 ```bash
-python3 $RW plan          # add --full to force everything stale
+python3 "$RW" plan          # add --full to force everything stale
 ```
 
 This prints JSON: `stale` (modules needing pages, each with `module`,
-`page_id`, `files`, and a ready-to-use `prompt`) and `fresh` (up to date).
-If `stale` is empty and the user asked for an update, tell them the wiki
-is already current and skip to step 5.
+`page_id`, `hash`, `files`, and a ready-to-use `prompt`), `fresh` (up to
+date), `removed`, `overview_hash`, and `overview_stale`. If `stale` is empty and
+`overview_stale` is false, tell the user the wiki is current and skip to
+step 5. Removed modules or a missing overview still require step 4.
 
 Sanity-check the module split against the repo layout before generating.
 If it's clearly wrong, fix config globs and re-plan rather than writing
@@ -59,47 +65,55 @@ grounded in real code, with repo-relative paths in backticks.
 - **Few modules (≤3):** write them yourself, sequentially.
 - **Many modules:** spawn parallel subagents (one per module, batched
   sensibly). Give each subagent the module's `prompt` verbatim plus the
-  instruction to save its markdown to `/tmp/repowiki/<page_id>.md` and
+  instruction to save its markdown to `.repowiki/tmp/<page_id>.md` and
   output nothing else.
 
 Commit each finished page — this recomputes the module hash, updates
 state, and rebuilds the manifest and viewer:
 
 ```bash
-python3 $RW commit-page --module "<module name>" --file /tmp/repowiki/<page_id>.md
+python3 "$RW" commit-page --module "<module name>" \
+  --expected-hash "<hash from plan>" --file "$WORK/<page_id>.md"
 ```
 
 `--module` must match the `module` field from the plan exactly
-(e.g. `services/billing`, or `(root)`).
+(e.g. `services/billing`, or `(root)`). If commit reports that source changed,
+discard that page, re-plan, and regenerate it from the new prompt. A commit
+also validates the required headings, summary, diagrams, and file citations;
+fix rejected output rather than bypassing validation.
 
 ### 4. Write the overview
 
-After all module pages are committed:
+After all module pages are committed, or whenever `overview_stale` is true:
 
 ```bash
-python3 $RW overview-prompt > /tmp/repowiki/overview-prompt.txt
+python3 "$RW" overview-prompt > "$WORK/overview-prompt.txt"
 ```
 
 Follow that prompt (it embeds the fresh module summaries), save the page,
 then:
 
 ```bash
-python3 $RW commit-overview --file /tmp/repowiki/overview.md
+python3 "$RW" commit-overview --expected-hash "<overview_hash from plan>" \
+  --file "$WORK/overview.md"
 ```
 
 ### 5. Hand off
 
-- Offer to serve the wiki: `python3 $RW serve --port 8151` (run in the
+- Offer to serve the wiki: `python3 "$RW" serve --port 8151` (run in the
   background) and give the user http://127.0.0.1:8151
-- Offer `python3 $RW hook` to auto-refresh staleness tracking after
-  commits (regeneration itself still happens through this skill or the
-  standalone tool).
-- `python3 $RW status` shows freshness per module at any time.
+- Explain that the post-commit hook runs model-backed generation after every
+  commit and may consume quota. Install it only after explicit confirmation,
+  using `python3 "$RW" hook --yes`.
+- `python3 "$RW" status` shows freshness per module at any time.
 
 ## Quality bar for pages
 
 Pages are only useful if they're specific: named functions, types, routes,
-tables, and invariants — not generic prose. If a module's purpose is
-genuinely unclear from the code, say so on the page rather than invent a
-story. Every file mentioned must exist; the viewer links backticked paths
-to a source browser, so a wrong path is a broken link.
+tables, and invariants — not generic prose. Show, don't tell: each section
+should center on a Mermaid diagram, a verbatim code excerpt (prefixed with
+its repo-relative path in backticks), or a table, with prose only to
+connect them. If a module's purpose is genuinely unclear from the code, say
+so on the page rather than invent a story. Every file mentioned must exist;
+the viewer links backticked paths to a source browser, so a wrong path is a
+broken link.

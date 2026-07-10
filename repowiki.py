@@ -12,6 +12,7 @@ Commands:
   repowiki generate [--full]    (re)generate stale wiki pages
   repowiki status               show which modules are stale
   repowiki serve [--port N]     serve the wiki + source browser
+  repowiki export [--zip]       standalone offline single-file wiki
   repowiki chat "question"      ask a question grounded in the wiki
   repowiki hook                 install a git post-commit hook
 
@@ -29,6 +30,7 @@ Backends (config "backend"):
 from __future__ import annotations
 
 import argparse
+import base64
 import concurrent.futures as cf
 import fnmatch
 import hashlib
@@ -37,11 +39,13 @@ import http.server
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import time
 import urllib.request
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -62,6 +66,12 @@ DEFAULT_CONFIG = {
         "*.gif", "*.ico", "*.woff*", "*.ttf", "*.pdf", "*.zip", "*.jar",
         "*.class", "*.pyc", "node_modules/*", "target/*", "dist/*",
         "build/*", ".git/*", WIKI_DIR + "/*", "vendor/*", "*.snap",
+        # AI coding-assistant configuration: tooling around the repo, not the
+        # repo itself. Documenting it dilutes the wiki.
+        ".claude/*", ".cursor/*", ".cursorrules", ".aider*", ".windsurf/*",
+        ".continue/*", ".codeium/*", ".gemini/*", ".goose/*", ".roo/*",
+        ".github/copilot-*", "CLAUDE.md", "AGENTS.md", "GEMINI.md",
+        ".mcp.json",
     ],
     "include": [],                       # if non-empty, only these globs
     "claude_args": [],                   # extra args for `claude -p`
@@ -134,16 +144,24 @@ def looks_texty(path: str) -> bool:
 class Module:
     name: str          # e.g. "services/billing"
     files: list[str] = field(default_factory=list)
+    _page_id: str | None = None
 
     @property
     def page_id(self) -> str:
-        return re.sub(r"[^a-zA-Z0-9_-]+", "-", self.name).strip("-") or "root"
+        return self._page_id or (
+            re.sub(r"[^a-zA-Z0-9_-]+", "-", self.name).strip("-") or "root")
 
 def group_modules(files: list[str], max_files: int) -> list[Module]:
-    """Group files into directory-based modules; recursively split large dirs."""
+    """Group files into directory modules, preserving useful top-level structure."""
     modules: list[Module] = []
 
-    def bucket(prefix: str, fs: list[str]) -> None:
+    def add_chunks(name: str, fs: list[str]) -> None:
+        chunks = [fs[i:i + max_files] for i in range(0, len(fs), max_files)]
+        for i, chunk in enumerate(chunks, 1):
+            label = name if len(chunks) == 1 else f"{name} [part {i}]"
+            modules.append(Module(label, chunk))
+
+    def bucket(prefix: str, fs: list[str], split_top: bool = False) -> None:
         direct, subdirs = [], {}
         plen = len(prefix)
         for f in fs:
@@ -153,17 +171,31 @@ def group_modules(files: list[str], max_files: int) -> list[Module]:
                 subdirs.setdefault(d, []).append(f)
             else:
                 direct.append(f)
-        # Small enough (or nothing to split): single module.
-        if len(fs) <= max_files or not subdirs:
-            modules.append(Module(prefix.rstrip("/") or "(root)", fs))
+        name = prefix.rstrip("/") or "(root)"
+        # Keep top-level packages visible even in small repositories. Below
+        # that level, retain compact directory buckets up to the configured cap.
+        if len(fs) <= max_files and not split_top:
+            modules.append(Module(name, fs))
             return
         if direct:
-            modules.append(Module((prefix.rstrip("/") or "(root)"), direct))
+            add_chunks(name, direct)
         for d, sub in sorted(subdirs.items()):
             bucket(prefix + d + "/", sub)
 
-    bucket("", files)
-    return [m for m in modules if m.files]
+    bucket("", files, split_top=any("/" in f for f in files))
+    result = [m for m in modules if m.files]
+
+    # Sanitizing names can collide (for example `a.b` and `a-b`). Preserve
+    # readable IDs for the common case and suffix only actual collisions.
+    by_id: dict[str, list[Module]] = {}
+    for mod in result:
+        by_id.setdefault(mod.page_id, []).append(mod)
+    for page_id, colliding in by_id.items():
+        if len(colliding) > 1:
+            for mod in colliding:
+                suffix = hashlib.sha256(mod.name.encode()).hexdigest()[:8]
+                mod._page_id = f"{page_id}-{suffix}"
+    return result
 
 def git_hash_of(root: Path, files: list[str]) -> str:
     """Stable content hash for a set of files (uses git blob hashes if available)."""
@@ -223,10 +255,27 @@ def run_api(prompt: str, cfg: dict) -> str:
 def run_mock(prompt: str, cfg: dict) -> str:
     m = re.search(r"MODULE: (.+)", prompt)
     name = m.group(1) if m else "repository"
+    if name.endswith(" (overview)"):
+        repo = name.removesuffix(" (overview)")
+        return (f"# {repo}\n\n<!--SUMMARY-->Mock repository overview for "
+                f"{repo}, generated for deterministic pipeline testing."
+                f"<!--/SUMMARY-->\n\n## What this repository is\n\nMock system.\n\n"
+                f"## System architecture\n\n```mermaid\nflowchart LR\n"
+                f"  A[Input] --> B[Output]\n```\n\n## Primary flow\n\n"
+                f"```mermaid\nsequenceDiagram\n  A->>B: mock\n```\n\n"
+                f"## Module index\n\n| Module | Description |\n|---|---|\n"
+                f"| mock | Test module |\n\n## Infrastructure\n\n- Mock only\n\n"
+                f"## Where to start reading\n\n1. Read the generated module page.\n")
+    p = re.search(r"^FILES IN THIS MODULE:\n- ([^\n]+)", prompt, re.M)
+    path = p.group(1) if p else "README.md"
     return (f"# {name}\n\n<!--SUMMARY-->Mock summary for {name}: pipeline "
-            f"test output.<!--/SUMMARY-->\n\n## Overview\n\nPlaceholder page "
-            f"generated by the mock backend.\n\n```mermaid\nflowchart LR\n"
-            f"  A[{name}] --> B[depends on nothing]\n```\n")
+            f"test output.<!--/SUMMARY-->\n\n## Architecture\n\n```mermaid\n"
+            f"flowchart LR\n  A[Module] --> B[Output]\n```\n\n## Key flows\n\n"
+            f"`{path}`\n\n```text\nmock flow\n```\n\n## Key components\n\n"
+            f"| File or Symbol | Role |\n|---|---|\n| `{path}` | Mock input |\n\n"
+            f"`{path}`\n\n```text\nmock component\n```\n\n"
+            f"## Infrastructure & dependencies\n\nNone in mock mode.\n\n"
+            f"## Gotchas & invariants\n\nMock output only.\n")
 
 def call_llm(prompt: str, cfg: dict, cwd: Path) -> str:
     b = cfg["backend"]
@@ -256,26 +305,39 @@ Write a single Markdown wiki page with EXACTLY this shape:
 # {name}
 
 <!--SUMMARY-->One dense paragraph (3-5 sentences): what this module is, what
-it's responsible for, and how it relates to the rest of the repo.<!--/SUMMARY-->
+it's responsible for, the key infrastructure it touches, and how it relates
+to the rest of the repo.<!--/SUMMARY-->
 
-## Purpose & responsibilities
+## Architecture
+Lead with one ```mermaid``` block (flowchart or classDiagram) showing the
+module's internal structure and its place in the wider system, followed by
+at most 2-3 sentences of orientation. Keep node labels short; do not use
+parentheses or special characters inside node labels.
+## Key flows
+The 1-3 most important logic paths through this module (request handling,
+data transformation, lifecycle, core algorithm). For each: a ```mermaid```
+sequenceDiagram or flowchart of the steps, and/or a short verbatim code
+excerpt (5-15 lines, fenced with the language) of the core logic, prefixed
+by its repo-relative path in backticks, e.g. `{example}`. At most 2
+sentences of prose per flow.
 ## Key components
-For each important file/class/function: what it does and why it matters.
-Reference files by their repo-relative path in backticks, e.g. `{example}`.
-## How it connects
-Inbound/outbound dependencies on other parts of the repo (imports, calls,
-shared types, config). Name concrete symbols where possible.
-## Diagram
-One ```mermaid``` block (flowchart or classDiagram) of the module's internal
-structure or its place in the wider system. Keep node labels short; do not
-use parentheses or special characters inside node labels.
+A markdown table: File or Symbol | Role. One row per important file, class,
+or function, referenced by repo-relative path in backticks. After the table,
+one verbatim excerpt of the single most load-bearing function or type
+(signature plus the lines that matter).
+## Infrastructure & dependencies
+Entry points, config files, env vars, external services, storage, build/run
+commands, and inbound/outbound dependencies on other parts of the repo
+(imports, calls, shared types). Name concrete symbols and paths.
 ## Gotchas & invariants
 Non-obvious behavior, ordering constraints, error handling, TODO/FIXME debt.
 
-Rules: output ONLY the markdown page, no preamble. Be specific and concrete —
-named functions, types, routes, tables — not generic prose. Keep it under
-~700 words. Always reference files by repo-relative path in backticks so the
-wiki can link them.
+Rules: output ONLY the markdown page, no preamble. Show, don't tell: every
+section should center on a diagram, code excerpt, or table, with prose only
+to connect them. Copy excerpts verbatim from the actual files and prefix
+each with its repo-relative path in backticks so the wiki can link it. Be
+specific and concrete — named functions, types, routes, tables. Keep prose
+under ~400 words total; diagrams, code blocks, and tables do not count.
 """
 
 MODULE_PROMPT_CONTEXT = MODULE_PROMPT_AGENT.replace(
@@ -301,20 +363,29 @@ Write a single Markdown page with EXACTLY this shape:
 <!--SUMMARY-->One paragraph: what this system is and does.<!--/SUMMARY-->
 
 ## What this repository is
-Plain-language description of the system, its domain, and its users.
-## Architecture
-How the modules fit together: layers, data flow, entry points. Reference
-modules by name.
-## System diagram
-One ```mermaid``` flowchart showing the major modules and the direction of
-dependencies/data flow between them. Short labels, no parentheses in labels.
+2-4 sentences: the system, its domain, and its users.
+## System architecture
+One ```mermaid``` flowchart of the major modules and the direction of
+dependencies/data flow between them; use subgraphs to group layers (entry
+points, core logic, infrastructure). Short labels, no parentheses in labels.
+Follow with at most 4 sentences on how the layers fit together.
+## Primary flow
+One ```mermaid``` sequenceDiagram (or flowchart) tracing the single most
+important end-to-end path through the system — from entry point to output —
+naming the modules it crosses. At most 2 sentences of commentary.
 ## Module index
 A markdown table: Module | One-line description. One row per module, using
 the exact module names given above.
+## Infrastructure
+A compact list: entry points, configuration, storage/state, external
+services, and how the system is built and run. Include only what the module
+summaries support; omit items the summaries don't mention.
 ## Where to start reading
 For a new engineer: the 3-5 files or modules to read first, and in what order.
 
-Rules: output ONLY the markdown, no preamble. Under ~800 words.
+Rules: output ONLY the markdown, no preamble. Prefer diagrams and tables
+over prose; keep prose under ~300 words total (diagrams and tables do not
+count). Do not invent details the summaries don't support.
 """
 
 CHAT_PROMPT = """\
@@ -370,6 +441,52 @@ def extract_summary(md: str) -> str:
             return line[:300]
     return ""
 
+MODULE_HEADINGS = (
+    "## Architecture",
+    "## Key flows",
+    "## Key components",
+    "## Infrastructure & dependencies",
+    "## Gotchas & invariants",
+)
+
+OVERVIEW_HEADINGS = (
+    "## What this repository is",
+    "## System architecture",
+    "## Primary flow",
+    "## Module index",
+    "## Infrastructure",
+    "## Where to start reading",
+)
+
+def validate_page(md: str, *, module: Module | None = None,
+                  overview: bool = False,
+                  known_files: set[str] | None = None) -> None:
+    """Reject incomplete model output before it can be marked fresh."""
+    kind = "overview" if overview else f"module {module.name!r}"
+    if not md.lstrip().startswith("# "):
+        raise ValueError(f"{kind} page must start with a level-one heading")
+    summary = extract_summary(md)
+    if len(summary) < 20 or "<!--SUMMARY-->" not in md or "<!--/SUMMARY-->" not in md:
+        raise ValueError(f"{kind} page is missing a substantive SUMMARY block")
+    required = OVERVIEW_HEADINGS if overview else MODULE_HEADINGS
+    missing = [heading for heading in required if heading not in md]
+    if missing:
+        raise ValueError(f"{kind} page is missing headings: {', '.join(missing)}")
+    if not re.search(r"```mermaid\s*\n", md):
+        raise ValueError(f"{kind} page must contain a Mermaid diagram")
+    if module is not None:
+        cited = set(re.findall(r"`([^`\n]+)`", md))
+        if not cited.intersection(module.files):
+            raise ValueError(
+                f"module {module.name!r} page must cite at least one module file")
+        if known_files is not None:
+            pathlike = {ref for ref in cited
+                        if "/" in ref and bool(Path(ref).suffix)}
+            unknown = sorted(pathlike - known_files)
+            if unknown:
+                raise ValueError("page cites unknown repository paths: "
+                                 + ", ".join(unknown[:5]))
+
 def generate(root: Path, cfg: dict, full: bool, quiet: bool) -> None:
     t0 = time.time()
     files = list_files(root, cfg)
@@ -409,6 +526,7 @@ def generate(root: Path, cfg: dict, full: bool, quiet: bool) -> None:
             md = call_llm(prompt, cfg, root)
             if not md.strip().startswith("#"):
                 md = f"# {mod.name}\n\n{md}"
+            validate_page(md, module=mod, known_files=set(files))
             (wiki / f"{mod.page_id}.md").write_text(md)
             state["modules"][mod.name] = {
                 "hash": h, "page_id": mod.page_id,
@@ -428,13 +546,15 @@ def generate(root: Path, cfg: dict, full: bool, quiet: bool) -> None:
 
     # Overview page: regenerate whenever anything changed (or missing).
     overview_path = wiki / "overview.md"
-    if stale or full or not overview_path.exists():
+    need_overview = bool(stale or full or not overview_path.exists())
+    if need_overview and not errors:
         summaries = "\n".join(
             f"- **{name}**: {info.get('summary','(no summary)')}"
             for name, info in sorted(state["modules"].items()))
         try:
             md = call_llm(OVERVIEW_PROMPT.format(repo=root.name,
                                                  summaries=summaries), cfg, root)
+            validate_page(md, overview=True)
             overview_path.write_text(md)
             if not quiet:
                 print("  ✓ overview")
@@ -442,6 +562,9 @@ def generate(root: Path, cfg: dict, full: bool, quiet: bool) -> None:
             errors.append(f"overview: {e}")
             if not quiet:
                 print(f"  ✗ overview: {e}", file=sys.stderr)
+    elif need_overview and errors and not quiet:
+        print("  - overview skipped because one or more module pages failed",
+              file=sys.stderr)
 
     save_state(root, state)
     write_manifest(root, state, files)
@@ -474,6 +597,8 @@ def status(root: Path, cfg: dict) -> None:
         prev = state["modules"].get(mod.name, {})
         mark = "fresh" if prev.get("hash") == h else "STALE"
         print(f"  [{mark}] {mod.name}  ({len(mod.files)} files)")
+    for name, _ in removed_modules(state, modules):
+        print(f"  [REMOVED] {name}")
 
 # --------------------------------------------------------------------------
 # Plumbing for in-session agents (Claude Code plugin mode)
@@ -487,11 +612,35 @@ def status(root: Path, cfg: dict) -> None:
 def current_modules(root: Path, cfg: dict) -> list[Module]:
     return group_modules(list_files(root, cfg), cfg["max_module_files"])
 
+def module_snapshot_hash(root: Path, modules: list[Module]) -> str:
+    snapshot = "\n".join(
+        f"{mod.name}\0{git_hash_of(root, mod.files)}" for mod in modules)
+    return hashlib.sha256(snapshot.encode()).hexdigest()[:16]
+
+def removed_modules(state: dict, modules: list[Module]) -> list[tuple[str, str]]:
+    current = {m.name for m in modules}
+    return [(name, info.get("page_id", ""))
+            for name, info in state["modules"].items()
+            if name not in current]
+
+def prune_removed(root: Path, state: dict, modules: list[Module]) -> list[str]:
+    wiki = root / WIKI_DIR / "wiki"
+    removed = removed_modules(state, modules)
+    for name, page_id in removed:
+        if page_id:
+            (wiki / f"{page_id}.md").unlink(missing_ok=True)
+        del state["modules"][name]
+    return [name for name, _ in removed]
+
 def plan_cmd(root: Path, cfg: dict, full: bool) -> None:
     state = load_state(root)
     wiki = root / WIKI_DIR / "wiki"
-    out = {"repo": root.name, "wiki_dir": str(wiki), "stale": [], "fresh": []}
-    for mod in current_modules(root, cfg):
+    modules = current_modules(root, cfg)
+    removed = removed_modules(state, modules)
+    out = {"repo": root.name, "wiki_dir": str(wiki), "stale": [],
+           "fresh": [], "removed": [name for name, _ in removed],
+           "overview_hash": module_snapshot_hash(root, modules)}
+    for mod in modules:
         h = git_hash_of(root, mod.files)
         prev = state["modules"].get(mod.name, {})
         if full or prev.get("hash") != h \
@@ -499,13 +648,15 @@ def plan_cmd(root: Path, cfg: dict, full: bool) -> None:
             filelist = "\n".join(f"- {f}" for f in mod.files[:400])
             out["stale"].append({
                 "module": mod.name, "page_id": mod.page_id,
-                "files": mod.files,
+                "files": mod.files, "hash": h,
                 "prompt": MODULE_PROMPT_AGENT.format(
                     name=mod.name, filelist=filelist,
                     example=mod.files[0] if mod.files else "src/main.rs"),
             })
         else:
             out["fresh"].append(mod.name)
+    out["overview_stale"] = bool(
+        out["stale"] or removed or not (wiki / "overview.md").exists())
     print(json.dumps(out, indent=1))
 
 def read_page_input(args) -> str:
@@ -514,42 +665,75 @@ def read_page_input(args) -> str:
         sys.exit("empty page content")
     return md
 
-def commit_page(root: Path, cfg: dict, module: str, md: str) -> None:
-    match = next((m for m in current_modules(root, cfg) if m.name == module),
-                 None)
+def commit_page(root: Path, cfg: dict, module: str, md: str,
+                expected_hash: str | None = None) -> None:
+    modules = current_modules(root, cfg)
+    match = next((m for m in modules if m.name == module), None)
     if match is None:
         sys.exit(f"unknown module {module!r} — run `repowiki plan` for the "
                  f"current module list")
     if not md.strip().startswith("#"):
         md = f"# {module}\n\n{md}"
+    current_hash = git_hash_of(root, match.files)
+    if expected_hash is not None and current_hash != expected_hash:
+        sys.exit(f"module {module!r} changed after planning — run `repowiki "
+                 f"plan` again (expected {expected_hash}, found {current_hash})")
+    try:
+        validate_page(md, module=match,
+                      known_files=set(list_files(root, cfg)))
+    except ValueError as e:
+        sys.exit(f"invalid page: {e}")
     state = load_state(root)
     wiki = root / WIKI_DIR / "wiki"
     wiki.mkdir(parents=True, exist_ok=True)
     (wiki / f"{match.page_id}.md").write_text(md)
     state["modules"][module] = {
-        "hash": git_hash_of(root, match.files), "page_id": match.page_id,
+        "hash": current_hash, "page_id": match.page_id,
         "summary": extract_summary(md), "files": match.files,
         "generated_at": int(time.time()),
     }
+    prune_removed(root, state, modules)
     save_state(root, state)
     write_manifest(root, state, list_files(root, cfg))
     write_viewer(root)
     print(f"committed {match.page_id}.md")
 
 def overview_prompt(root: Path) -> None:
+    cfg = load_config(root)
     state = load_state(root)
-    if not state["modules"]:
+    modules = current_modules(root, cfg)
+    current = {m.name for m in modules}
+    active = {name: info for name, info in state["modules"].items()
+              if name in current}
+    if not active:
         sys.exit("no module pages yet — commit module pages first")
+    stale = [m.name for m in modules
+             if active.get(m.name, {}).get("hash") != git_hash_of(root, m.files)]
+    if stale:
+        sys.exit("module pages are stale or missing — commit them first: "
+                 + ", ".join(stale))
     summaries = "\n".join(
         f"- **{name}**: {info.get('summary', '(no summary)')}"
-        for name, info in sorted(state["modules"].items()))
+        for name, info in sorted(active.items()))
     print(OVERVIEW_PROMPT.format(repo=root.name, summaries=summaries))
 
-def commit_overview(root: Path, cfg: dict, md: str) -> None:
+def commit_overview(root: Path, cfg: dict, md: str,
+                    expected_hash: str | None = None) -> None:
     state = load_state(root)
+    modules = current_modules(root, cfg)
+    current_hash = module_snapshot_hash(root, modules)
+    if expected_hash is not None and current_hash != expected_hash:
+        sys.exit("repository changed after planning the overview — re-plan "
+                 f"(expected {expected_hash}, found {current_hash})")
+    try:
+        validate_page(md, overview=True)
+    except ValueError as e:
+        sys.exit(f"invalid overview: {e}")
     wiki = root / WIKI_DIR / "wiki"
     wiki.mkdir(parents=True, exist_ok=True)
+    prune_removed(root, state, modules)
     (wiki / "overview.md").write_text(md)
+    save_state(root, state)
     write_manifest(root, state, list_files(root, cfg))
     write_viewer(root)
     print("committed overview.md")
@@ -585,20 +769,46 @@ def chat(root: Path, cfg: dict, question: str) -> None:
 # Serve (wiki + read-only source browser)
 # --------------------------------------------------------------------------
 
+VIEWER_CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline' "
+              "https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline'; "
+              "img-src 'self' data:; connect-src 'self'; object-src 'none'; "
+              "base-uri 'none'; frame-ancestors 'none'")
+
+def safe_source_target(root: Path, rel: str,
+                       allowed_files: set[str]) -> Path | None:
+    """Resolve a manifest file without allowing absolute or sibling paths."""
+    rel = urllib.parse.unquote(rel)
+    candidate = Path(rel)
+    if candidate.is_absolute() or rel not in allowed_files:
+        return None
+    root_resolved = root.resolve()
+    target = (root_resolved / candidate).resolve()
+    if not target.is_relative_to(root_resolved) or not target.is_file():
+        return None
+    return target
+
 def serve(root: Path, port: int) -> None:
     wiki = root / WIKI_DIR / "wiki"
     if not (wiki / "index.html").exists():
         sys.exit("no wiki yet — run `repowiki generate` first")
 
+    allowed_files = set(list_files(root, load_config(root)))
+
     class Handler(http.server.SimpleHTTPRequestHandler):
+        def end_headers(self):
+            self.send_header("Content-Security-Policy", VIEWER_CSP)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            super().end_headers()
+
         def do_GET(self):
-            if self.path.startswith("/src/"):
-                rel = urllib.request.unquote(self.path[len("/src/"):])
-                target = (root / rel).resolve()
-                if not str(target).startswith(str(root.resolve())) \
-                        or not target.is_file():
+            path = urllib.parse.urlsplit(self.path).path
+            if path.startswith("/src/"):
+                rel = path[len("/src/"):]
+                target = safe_source_target(root, rel, allowed_files)
+                if target is None:
                     self.send_error(404); return
-                body = source_page(rel, target)
+                body = source_page(urllib.parse.unquote(rel), target)
                 data = body.encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -644,13 +854,26 @@ def source_page(rel: str, target: Path) -> str:
 # Git hook
 # --------------------------------------------------------------------------
 
-def install_hook(root: Path) -> None:
+def install_hook(root: Path, assume_yes: bool = False) -> None:
     hooks = root / ".git" / "hooks"
     if not hooks.is_dir():
         sys.exit("not a git repo (no .git/hooks)")
+    warning = ("The post-commit hook starts wiki generation after every commit. "
+               "It may consume model quota and sends repository context through "
+               "the configured backend.")
+    if not assume_yes:
+        print(f"warning: {warning}", file=sys.stderr)
+        if not sys.stdin.isatty():
+            sys.exit("rerun with `repowiki hook --yes` after confirming")
+        if input("Install the hook? [y/N] ").strip().lower() not in ("y", "yes"):
+            sys.exit("hook not installed")
     script = hooks / "post-commit"
-    line = (f'{sys.executable} "{Path(__file__).resolve()}" generate '
-            f'--quiet >/dev/null 2>&1 &\n')
+    lock = shlex.quote(str(root / ".git" / "repowiki-generate.lock"))
+    python = shlex.quote(sys.executable)
+    executable = shlex.quote(str(Path(__file__).resolve()))
+    line = (f'( lock={lock}; mkdir "$lock" 2>/dev/null || exit 0; '
+            f'trap \'rmdir "$lock"\' EXIT; {python} {executable} generate '
+            f'--quiet ) >/dev/null 2>&1 &\n')
     if script.exists() and "repowiki" not in script.read_text():
         script.write_text(script.read_text().rstrip() + "\n# repowiki\n" + line)
     else:
@@ -668,9 +891,12 @@ def write_viewer(root: Path) -> None:
 VIEWER_HTML = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'">
 <title>repowiki</title>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/marked/12.0.0/marked.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/mermaid/10.9.0/mermaid.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/marked/12.0.0/marked.min.js" integrity="sha512-tjg8I2d6Fi0OBGz1csmr7RfI4uupYaCfL/RqhVRTS42RMGwfBsjwBGmhzhI+e2dPmyew8cFkoxnVkGvADDLvbg==" crossorigin="anonymous"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/mermaid/10.9.0/mermaid.min.js" integrity="sha512-gx05X612uoaolzJ5Ee/786b3th+qzAm90TOvRwZJwnE8yr0sHQG8eLxdR0/Hbqc2IFh2mWHzzXk79g3atNSwsQ==" crossorigin="anonymous"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.4.11/purify.min.js" integrity="sha512-vBe+8DnrK9HGgW5O2AOqY/sJxCkEXEilaOolPs6lx/dxgn9K7dJIsHCOYAJL9ZaqImJbeV9MQsLLaSToUWSCXQ==" crossorigin="anonymous"></script>
+<script id="bundle" type="application/json">null</script>
 <style>
 :root{
   --bg:#14161a; --panel:#1b1e24; --line:#2a2e36; --ink:#d6d3cb;
@@ -739,15 +965,29 @@ th{background:var(--code);color:var(--amber)}
 </aside>
 <main id="content"><div class="empty">loading…</div></main>
 <script>
-mermaid.initialize({startOnLoad:false, theme:"dark",
+mermaid.initialize({startOnLoad:false, securityLevel:"strict", theme:"dark",
   themeVariables:{background:"#1b1e24", primaryColor:"#22262e",
     primaryTextColor:"#d6d3cb", primaryBorderColor:"#2a2e36",
     lineColor:"#8b8f98", secondaryColor:"#22262e", tertiaryColor:"#1b1e24"}});
 
-let M=null, fileSet=new Set();
+let M=null, fileSet=new Set(), searchIndex=null;
+
+// Non-null only in a standalone export: {manifest, pages:{id:markdown}}.
+// When present the viewer never touches the network or the filesystem, so the
+// single .html works from file:// with no server.
+const BUNDLE = JSON.parse(document.getElementById("bundle").textContent);
+
+async function loadPage(id){
+  if(BUNDLE){
+    const md = BUNDLE.pages[id];
+    if(md == null) throw new Error("no such page");
+    return md;
+  }
+  return (await fetch(id+".md")).text();
+}
 
 async function boot(){
-  M = await (await fetch("manifest.json")).json();
+  M = BUNDLE ? BUNDLE.manifest : await (await fetch("manifest.json")).json();
   fileSet = new Set(M.files);
   document.getElementById("repoName").textContent = M.repo;
   document.getElementById("stamp").textContent =
@@ -772,8 +1012,10 @@ async function route(){
     a.classList.toggle("active", a.dataset.id===id));
   const el = document.getElementById("content");
   try{
-    const md = await (await fetch(id+".md")).text();
-    el.innerHTML = marked.parse(md.replace(/<!--SUMMARY-->|<!--\/SUMMARY-->/g,""));
+    const md = await loadPage(id);
+    const rendered=marked.parse(md.replace(/<!--SUMMARY-->|<!--\/SUMMARY-->/g,""));
+    el.innerHTML=DOMPurify.sanitize(rendered, {
+      USE_PROFILES:{html:true}, FORBID_TAGS:["style","form"]});
     linkifyPaths(el);
     renderMermaid(el);
     crossLink(el);
@@ -781,14 +1023,17 @@ async function route(){
   }catch(e){ el.innerHTML = '<div class="empty">page not found</div>'; }
 }
 
-// turn `path/to/file.rs` code spans that match real repo files into /src/ links
+// turn `path/to/file.rs` code spans that match real repo files into /src/ links.
+// fileSet is empty in a standalone export — no source browser to link to.
 function linkifyPaths(el){
+  if(!fileSet.size) return;
   el.querySelectorAll("code").forEach(c=>{
     if(c.parentElement.tagName==="PRE") return;
     const t=c.textContent.trim();
     if(fileSet.has(t)){
       const a=document.createElement("a");
-      a.href="/src/"+t; a.target="_blank"; a.appendChild(c.cloneNode(true));
+      a.href="/src/"+encodeURIComponent(t); a.target="_blank";
+      a.rel="noopener"; a.appendChild(c.cloneNode(true));
       c.replaceWith(a);
     }
   });
@@ -810,22 +1055,39 @@ async function renderMermaid(el){
     const src=c.textContent;
     c.closest("pre").replaceWith(div);
     try{ const {svg}=await mermaid.render("g"+i+Date.now(), src);
-      div.innerHTML=svg; }
+      div.innerHTML=DOMPurify.sanitize(svg, {USE_PROFILES:{svg:true,svgFilters:true}}); }
     catch(e){ div.innerHTML="<pre>"+esc(src)+"</pre>"; }
   }
 }
 
 // search
 const q=document.getElementById("q"), res=document.getElementById("results");
-q.addEventListener("input", ()=>{
+let searchGeneration=0;
+async function getSearchIndex(){
+  if(!searchIndex){
+    searchIndex=Promise.all(M.pages.map(async p=>{
+      let md=""; try{md=await loadPage(p.id)}catch(e){}
+      const plain=md.replace(/```[a-zA-Z0-9_-]*\n/g," ").replace(/```/g," ")
+        .replace(/[#*`|<>\[\]()]/g," ")
+        .replace(/\s+/g," ").trim();
+      return {page:p, plain, hay:(p.module+" "+(p.summary||"")+" "+plain).toLowerCase()};
+    }));
+  }
+  return searchIndex;
+}
+q.addEventListener("input", async ()=>{
+  const generation=++searchGeneration;
   const term=q.value.trim().toLowerCase();
   if(!term){res.hidden=true;res.innerHTML="";return}
-  const hits=M.pages.filter(p=>
-    (p.module+" "+(p.summary||"")).toLowerCase().includes(term)).slice(0,12);
   res.hidden=false;
-  res.innerHTML=hits.map(p=>`<div class="hit" data-id="${p.id}">
-    <div class="t">${esc(p.module)}</div>
-    <div class="s">${esc((p.summary||"").slice(0,120))}</div></div>`).join("")
+  res.innerHTML='<div class="hit"><div class="s">searching…</div></div>';
+  const entries=await getSearchIndex();
+  if(generation!==searchGeneration) return;
+  const hits=entries.filter(e=>e.hay.includes(term)).slice(0,12);
+  res.hidden=false;
+  res.innerHTML=hits.map(e=>`<div class="hit" data-id="${e.page.id}">
+    <div class="t">${esc(e.page.module)}</div>
+    <div class="s">${esc((e.page.summary||e.plain).slice(0,160))}</div></div>`).join("")
     || '<div class="hit"><div class="s">no matches</div></div>';
   res.querySelectorAll(".hit[data-id]").forEach(h=>h.onclick=()=>{
     location.hash="#"+h.dataset.id; res.hidden=true; q.value="";});
@@ -835,6 +1097,128 @@ document.addEventListener("keydown",e=>{
 boot();
 </script></body></html>
 """
+
+# --------------------------------------------------------------------------
+# Standalone export
+#
+# One self-contained .html: every page's markdown, the manifest, and the
+# browser libraries are inlined, so the file renders from file:// with no
+# server and no network. Sources are not embedded — code spans stay plain
+# text rather than dangling /src/ links.
+# --------------------------------------------------------------------------
+
+# url + subresource integrity of the renderer libs. The <script> tags in
+# VIEWER_HTML are rebuilt from this and must match byte for byte; export checks.
+VENDOR_JS = {
+    "marked.min.js": (
+        "https://cdnjs.cloudflare.com/ajax/libs/marked/12.0.0/marked.min.js",
+        "sha512-tjg8I2d6Fi0OBGz1csmr7RfI4uupYaCfL/RqhVRTS42RMGwfBsjwBGmhzhI"
+        "+e2dPmyew8cFkoxnVkGvADDLvbg=="),
+    "mermaid.min.js": (
+        "https://cdnjs.cloudflare.com/ajax/libs/mermaid/10.9.0/mermaid.min.js",
+        "sha512-gx05X612uoaolzJ5Ee/786b3th+qzAm90TOvRwZJwnE8yr0sHQG8eLxdR0/Hbqc"
+        "2IFh2mWHzzXk79g3atNSwsQ=="),
+    "purify.min.js": (
+        "https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.4.11/purify.min.js",
+        "sha512-vBe+8DnrK9HGgW5O2AOqY/sJxCkEXEilaOolPs6lx/dxgn9K7dJIsHCOYAJL9Zaq"
+        "ImJbeV9MQsLLaSToUWSCXQ=="),
+}
+
+def script_tag(url: str, sri: str) -> str:
+    return (f'<script src="{url}" integrity="{sri}" '
+            f'crossorigin="anonymous"></script>')
+
+def sri_of(data: bytes, sri: str) -> str:
+    algo = sri.split("-", 1)[0]
+    digest = hashlib.new(algo, data).digest()
+    return f"{algo}-" + base64.b64encode(digest).decode()
+
+def vendor_js(root: Path, name: str, url: str, sri: str) -> str:
+    """Fetch a renderer lib once, cache it, and verify it against its SRI.
+
+    The bytes get inlined into a file the user mails out, so a corrupted
+    download or a tampered cache must fail loudly rather than ship.
+    """
+    cache = root / WIKI_DIR / "vendor" / name
+    if cache.exists():
+        data = cache.read_bytes()
+    else:
+        try:
+            with urllib.request.urlopen(url, timeout=60) as r:
+                data = r.read()
+        except Exception as e:
+            sys.exit(f"cannot download {name} ({e}).\nA standalone export "
+                     f"inlines it. Fetch it once by hand:\n"
+                     f"  mkdir -p {cache.parent}\n  curl -fsSL {url} -o {cache}")
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_bytes(data)
+
+    actual = sri_of(data, sri)
+    if actual != sri:
+        sys.exit(f"integrity check failed for {cache}\n  expected {sri}\n"
+                 f"  actual   {actual}\nDelete the file and re-run to refetch.")
+    return data.decode()
+
+def inline_script(js: str) -> str:
+    """Neutralize sequences that would close the enclosing <script> element."""
+    return js.replace("</script", "<\\/script")
+
+def export_html(root: Path) -> tuple[str, str]:
+    wiki = root / WIKI_DIR / "wiki"
+    manifest_path = wiki / "manifest.json"
+    if not manifest_path.exists():
+        sys.exit("no wiki yet — run `repowiki generate` first")
+
+    manifest = json.loads(manifest_path.read_text())
+    pages: dict[str, str] = {}
+    for page in manifest["pages"]:
+        md = wiki / f"{page['id']}.md"
+        if md.exists():
+            pages[page["id"]] = md.read_text()
+    if not pages:
+        sys.exit("no pages to export")
+    manifest["pages"] = [p for p in manifest["pages"] if p["id"] in pages]
+    manifest["files"] = []      # no source browser in a standalone file
+
+    # `<` can't appear raw inside <script type="application/json">.
+    bundle = json.dumps({"manifest": manifest, "pages": pages}) \
+        .replace("<", "\\u003c")
+
+    doc = VIEWER_HTML
+    for name, (url, sri) in VENDOR_JS.items():
+        tag = script_tag(url, sri)
+        if tag not in doc:
+            sys.exit(f"VIEWER_HTML no longer loads {name} from {url} — "
+                     f"update VENDOR_JS to match")
+        doc = doc.replace(
+            tag, "<script>" + inline_script(vendor_js(root, name, url, sri))
+            + "</script>")
+
+    placeholder = '<script id="bundle" type="application/json">null</script>'
+    if placeholder not in doc:
+        sys.exit("VIEWER_HTML is missing the bundle placeholder")
+    doc = doc.replace(
+        placeholder,
+        f'<script id="bundle" type="application/json">{bundle}</script>')
+    doc = doc.replace("<title>repowiki</title>",
+                      f"<title>{html.escape(manifest['repo'])} — wiki</title>")
+    return doc, f"{root.name}-wiki.html"
+
+def export_cmd(root: Path, out: str | None, as_zip: bool) -> None:
+    doc, default_name = export_html(root)
+    dest = Path(out) if out else root / WIKI_DIR / default_name
+    if as_zip:
+        if dest.suffix == ".html":
+            dest = dest.with_suffix(".zip")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        import zipfile
+        with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr(default_name, doc)
+    else:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(doc)
+    kb = dest.stat().st_size / 1024
+    print(f"wrote {dest} ({kb:,.0f} KB) — open it anywhere, no server needed")
 
 # --------------------------------------------------------------------------
 # CLI
@@ -851,9 +1235,13 @@ def cmd_init(root: Path) -> None:
         print(f"wrote {p}")
     gi = root / ".gitignore"
     marker = WIKI_DIR + "/"
-    if gi.exists() and marker not in gi.read_text():
+    if not gi.exists():
+        gi.write_text(f"{marker}\n")
+        print(f"created .gitignore with {marker}")
+    elif marker not in gi.read_text().splitlines():
         with gi.open("a") as f:
-            f.write(f"\n{marker}\n")
+            prefix = "" if gi.stat().st_size == 0 else "\n"
+            f.write(f"{prefix}{marker}\n")
         print(f"added {marker} to .gitignore")
 
 def main() -> None:
@@ -872,14 +1260,24 @@ def main() -> None:
     cp = sub.add_parser("commit-page", help="store a module page (stdin or --file)")
     cp.add_argument("--module", required=True)
     cp.add_argument("--file")
+    cp.add_argument("--expected-hash",
+                    help="reject the page if module content changed after planning")
     sub.add_parser("overview-prompt", help="print the overview-page prompt")
     co = sub.add_parser("commit-overview", help="store the overview page")
     co.add_argument("--file")
+    co.add_argument("--expected-hash",
+                    help="reject the overview if repository content changed")
     s = sub.add_parser("serve")
     s.add_argument("--port", type=int, default=8151)
+    e = sub.add_parser("export", help="write a standalone, offline single-file wiki")
+    e.add_argument("--out", help="output path (default .repowiki/<repo>-wiki.html)")
+    e.add_argument("--zip", action="store_true", dest="as_zip",
+                   help="wrap the html in a zip, ready to send")
     c = sub.add_parser("chat")
     c.add_argument("question")
-    sub.add_parser("hook")
+    h = sub.add_parser("hook")
+    h.add_argument("--yes", action="store_true",
+                   help="confirm background model usage without prompting")
     args = ap.parse_args()
 
     root = repo_root(Path(args.repo))
@@ -899,17 +1297,20 @@ def main() -> None:
     elif args.cmd == "plan":
         plan_cmd(root, cfg, full=args.full)
     elif args.cmd == "commit-page":
-        commit_page(root, cfg, args.module, read_page_input(args))
+        commit_page(root, cfg, args.module, read_page_input(args),
+                    args.expected_hash)
     elif args.cmd == "overview-prompt":
         overview_prompt(root)
     elif args.cmd == "commit-overview":
-        commit_overview(root, cfg, read_page_input(args))
+        commit_overview(root, cfg, read_page_input(args), args.expected_hash)
     elif args.cmd == "serve":
         serve(root, args.port)
+    elif args.cmd == "export":
+        export_cmd(root, args.out, args.as_zip)
     elif args.cmd == "chat":
         chat(root, cfg, args.question)
     elif args.cmd == "hook":
-        install_hook(root)
+        install_hook(root, args.yes)
 
 if __name__ == "__main__":
     try:

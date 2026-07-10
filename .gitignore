@@ -1,3 +1,4 @@
 dist/
-.repowiki/
+.repowiki/*
+!.repowiki/config.json
 __pycache__/

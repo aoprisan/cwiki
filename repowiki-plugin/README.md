@@ -16,8 +16,9 @@ Inside a session that would mean nested Claude processes burning tokens
 twice. The plugin instead uses two plumbing commands added for exactly
 this purpose:
 
-- `repowiki plan` → JSON of stale modules, each with a ready-made page
-  prompt (deterministic: grouping, hashing)
+- `repowiki plan` → JSON of stale/removed modules, snapshot hashes,
+  overview status, and ready-made page prompts (deterministic: grouping,
+  hashing)
 - `repowiki commit-page` / `commit-overview` → store a page, recompute the
   module hash, rebuild manifest + viewer (deterministic: bookkeeping)
 
@@ -42,17 +43,13 @@ two copies can't drift. Build the assembled plugin first:
 claude --plugin-dir /path/to/dist/repowiki-plugin
 ```
 
-**Option B — skills-directory plugin (loads automatically, no marketplace):**
+Claude Code 2.1.128+ can also load the assembled zip directly:
 
 ```bash
-cp -r dist/repowiki-plugin ~/.claude/skills/repowiki
+claude --plugin-dir /path/to/dist/repowiki-plugin.zip
 ```
 
-Next session it loads as `repowiki@skills-dir`. Note the scope caveat for
-project-level installs: `.claude/skills/` plugins load from the directory
-where you *start* Claude Code, so launch from the repo root.
-
-**Option C — marketplace:** push `dist/repowiki-plugin` to a git repo, add a
+**Option B — marketplace:** push `dist/repowiki-plugin` to a git repo, add a
 `marketplace.json`, then `/plugin marketplace add <user>/<repo>` and
 `/plugin install repowiki@<marketplace>`.
 

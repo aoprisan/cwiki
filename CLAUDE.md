@@ -18,6 +18,7 @@ python3 repowiki.py generate --backend mock     # exercise the full pipeline wit
 python3 repowiki.py generate                    # real run (needs `claude` on PATH)
 python3 repowiki.py status                      # which modules are stale (free, no LLM)
 python3 repowiki.py serve --port 8151
+python3 repowiki.py export --zip                # standalone offline wiki, zipped
 python3 repowiki.py chat "how does X work?"
 ```
 
@@ -51,6 +52,22 @@ The pipeline in `repowiki.py` is a straight line, and each stage is one function
    file list, which is how the viewer knows to turn a backticked path into a `/src/` source-browser
    link. `VIEWER_HTML` is a string constant rewritten on every commit; edit the constant, not the
    generated file.
+7. **`export_cmd`** — reuses that same `VIEWER_HTML` for a standalone, offline, single-file wiki.
+
+### One viewer, two data sources
+
+`VIEWER_HTML` contains an empty `<script id="bundle" type="application/json">null</script>`. Served, the
+bundle is `null` and the viewer `fetch()`es `manifest.json` and each `.md`. `export_cmd` replaces that
+placeholder with `{manifest, pages}` and swaps the two cdnjs `<script src>` tags for their inlined
+sources, so the result renders from `file://` with no server and no network. Exports carry no repo
+sources: `manifest.files` is emptied, and `linkifyPaths` bails on an empty `fileSet` rather than emit
+`/src/` links that would 404.
+
+Three couplings will bite you. The bundle is embedded in a `type="application/json"` script, so `<` must
+stay escaped as `<`. Inlined library text is escaped for `</script`. And the `<script src>` tags in
+`VIEWER_HTML` must match `script_tag(url, sri)` byte for byte — `export` exits rather than silently ship
+a page that still phones home. `vendor_js` verifies the cached bytes against the pinned SRI before
+inlining, because those bytes end up in a file the user mails to someone.
 
 State lives in `.repowiki/state.json` (`modules → {hash, page_id, summary, files, generated_at}`) and
 is the only thing standing between an incremental run and a full regeneration.
