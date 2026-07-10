@@ -108,3 +108,17 @@ Obvious next steps, all localized in the code:
 JSON; the agent writes each page and hands it back via `commit-page`,
 which does the hashing/state/manifest/viewer bookkeeping. See the
 companion `repowiki-plugin/` for the packaged skills.
+
+Build it with `./build-plugin.sh` → `dist/repowiki-plugin/` (usable with
+`claude --plugin-dir`) and `dist/repowiki-plugin.zip`. The zip is not
+committed; `repowiki.py` lives once at the repo root and is vendored into
+the plugin at build time.
+
+## Releasing
+
+Pushing a `v*` tag builds the plugin and attaches the zip to a GitHub
+release (`.github/workflows/release.yml`):
+
+```bash
+git tag v0.1.0 && git push origin v0.1.0
+```

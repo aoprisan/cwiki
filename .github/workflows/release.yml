@@ -1,0 +1,33 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build plugin zip
+        run: ./build-plugin.sh
+
+      - name: Smoke-test the CLI
+        run: |
+          python3 --version
+          python3 repowiki.py --help > /dev/null
+          python3 dist/repowiki-plugin/skills/wiki/scripts/repowiki.py --help > /dev/null
+          cmp repowiki.py dist/repowiki-plugin/skills/wiki/scripts/repowiki.py
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes \
+            dist/repowiki-plugin.zip
