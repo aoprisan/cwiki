@@ -37,6 +37,7 @@ cd ~/work/your-repo
 repowiki init                 # writes .repowiki/config.json, gitignores it
 repowiki generate             # builds the wiki (incremental on reruns)
 repowiki serve                # http://127.0.0.1:8151
+repowiki export --zip         # one offline .html, zipped, ready to send
 repowiki hook                 # auto-regenerate in background after commits
 repowiki chat "how does auth token refresh work?"
 ```
@@ -45,6 +46,18 @@ The viewer renders Markdown + Mermaid client-side (marked/mermaid from
 cdnjs; the generated `.md` files are also perfectly readable in any editor
 or as an Obsidian vault). `/` focuses search. Any backticked path that
 matches a real repo file becomes a link into the source browser.
+
+## Sharing a wiki
+
+`repowiki export` inlines every page, the manifest, and both renderer
+libraries into a single self-contained `.html`. It opens from `file://` with
+no server and no network — hand it to someone on a plane. `--zip` wraps it
+for mail; `--out` picks the path.
+
+Sources are **not** embedded, so an export never leaks code: it carries the
+prose and diagrams only, and backticked paths stay plain text instead of
+linking to a source browser that isn't there. The renderer libraries are
+verified against their published SRI hashes before they are inlined.
 
 ## How it works
 
@@ -72,7 +85,7 @@ matches a real repo file becomes a link into the source browser.
 | `workers`           | `4`        | parallel module generations                    |
 | `max_module_files`  | `60`       | split threshold; lower = more, smaller pages   |
 | `max_context_bytes` | `90000`    | per-module budget for the non-agentic backends |
-| `include`/`exclude` | see file   | glob filters over `git ls-files`               |
+| `include`/`exclude` | see file   | glob filters over `git ls-files`; AI-assistant config (`.claude/`, `.cursor/`, `CLAUDE.md`, `AGENTS.md`, …) is excluded by default |
 | `claude_args`       | `[]`       | extra flags appended to `claude -p`            |
 
 ## Notes for a large monorepo (~1M lines)

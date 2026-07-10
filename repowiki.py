@@ -12,6 +12,7 @@ Commands:
   repowiki generate [--full]    (re)generate stale wiki pages
   repowiki status               show which modules are stale
   repowiki serve [--port N]     serve the wiki + source browser
+  repowiki export [--zip]       standalone offline single-file wiki
   repowiki chat "question"      ask a question grounded in the wiki
   repowiki hook                 install a git post-commit hook
 
@@ -29,6 +30,7 @@ Backends (config "backend"):
 from __future__ import annotations
 
 import argparse
+import base64
 import concurrent.futures as cf
 import fnmatch
 import hashlib
@@ -62,6 +64,12 @@ DEFAULT_CONFIG = {
         "*.gif", "*.ico", "*.woff*", "*.ttf", "*.pdf", "*.zip", "*.jar",
         "*.class", "*.pyc", "node_modules/*", "target/*", "dist/*",
         "build/*", ".git/*", WIKI_DIR + "/*", "vendor/*", "*.snap",
+        # AI coding-assistant configuration: tooling around the repo, not the
+        # repo itself. Documenting it dilutes the wiki.
+        ".claude/*", ".cursor/*", ".cursorrules", ".aider*", ".windsurf/*",
+        ".continue/*", ".codeium/*", ".gemini/*", ".goose/*", ".roo/*",
+        ".github/copilot-*", "CLAUDE.md", "AGENTS.md", "GEMINI.md",
+        ".mcp.json",
     ],
     "include": [],                       # if non-empty, only these globs
     "claude_args": [],                   # extra args for `claude -p`
@@ -669,8 +677,9 @@ VIEWER_HTML = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>repowiki</title>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/marked/12.0.0/marked.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/mermaid/10.9.0/mermaid.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/marked/12.0.0/marked.min.js" integrity="sha512-tjg8I2d6Fi0OBGz1csmr7RfI4uupYaCfL/RqhVRTS42RMGwfBsjwBGmhzhI+e2dPmyew8cFkoxnVkGvADDLvbg==" crossorigin="anonymous"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/mermaid/10.9.0/mermaid.min.js" integrity="sha512-gx05X612uoaolzJ5Ee/786b3th+qzAm90TOvRwZJwnE8yr0sHQG8eLxdR0/Hbqc2IFh2mWHzzXk79g3atNSwsQ==" crossorigin="anonymous"></script>
+<script id="bundle" type="application/json">null</script>
 <style>
 :root{
   --bg:#14161a; --panel:#1b1e24; --line:#2a2e36; --ink:#d6d3cb;
@@ -746,8 +755,22 @@ mermaid.initialize({startOnLoad:false, theme:"dark",
 
 let M=null, fileSet=new Set();
 
+// Non-null only in a standalone export: {manifest, pages:{id:markdown}}.
+// When present the viewer never touches the network or the filesystem, so the
+// single .html works from file:// with no server.
+const BUNDLE = JSON.parse(document.getElementById("bundle").textContent);
+
+async function loadPage(id){
+  if(BUNDLE){
+    const md = BUNDLE.pages[id];
+    if(md == null) throw new Error("no such page");
+    return md;
+  }
+  return (await fetch(id+".md")).text();
+}
+
 async function boot(){
-  M = await (await fetch("manifest.json")).json();
+  M = BUNDLE ? BUNDLE.manifest : await (await fetch("manifest.json")).json();
   fileSet = new Set(M.files);
   document.getElementById("repoName").textContent = M.repo;
   document.getElementById("stamp").textContent =
@@ -772,7 +795,7 @@ async function route(){
     a.classList.toggle("active", a.dataset.id===id));
   const el = document.getElementById("content");
   try{
-    const md = await (await fetch(id+".md")).text();
+    const md = await loadPage(id);
     el.innerHTML = marked.parse(md.replace(/<!--SUMMARY-->|<!--\/SUMMARY-->/g,""));
     linkifyPaths(el);
     renderMermaid(el);
@@ -781,8 +804,10 @@ async function route(){
   }catch(e){ el.innerHTML = '<div class="empty">page not found</div>'; }
 }
 
-// turn `path/to/file.rs` code spans that match real repo files into /src/ links
+// turn `path/to/file.rs` code spans that match real repo files into /src/ links.
+// fileSet is empty in a standalone export — no source browser to link to.
 function linkifyPaths(el){
+  if(!fileSet.size) return;
   el.querySelectorAll("code").forEach(c=>{
     if(c.parentElement.tagName==="PRE") return;
     const t=c.textContent.trim();
@@ -837,6 +862,124 @@ boot();
 """
 
 # --------------------------------------------------------------------------
+# Standalone export
+#
+# One self-contained .html: every page's markdown, the manifest, and the two
+# renderer libraries are inlined, so the file renders from file:// with no
+# server and no network. Sources are not embedded — code spans stay plain
+# text rather than dangling /src/ links.
+# --------------------------------------------------------------------------
+
+# url + subresource integrity of the renderer libs. The <script> tags in
+# VIEWER_HTML are rebuilt from this and must match byte for byte; export checks.
+VENDOR_JS = {
+    "marked.min.js": (
+        "https://cdnjs.cloudflare.com/ajax/libs/marked/12.0.0/marked.min.js",
+        "sha512-tjg8I2d6Fi0OBGz1csmr7RfI4uupYaCfL/RqhVRTS42RMGwfBsjwBGmhzhI"
+        "+e2dPmyew8cFkoxnVkGvADDLvbg=="),
+    "mermaid.min.js": (
+        "https://cdnjs.cloudflare.com/ajax/libs/mermaid/10.9.0/mermaid.min.js",
+        "sha512-gx05X612uoaolzJ5Ee/786b3th+qzAm90TOvRwZJwnE8yr0sHQG8eLxdR0/Hbqc"
+        "2IFh2mWHzzXk79g3atNSwsQ=="),
+}
+
+def script_tag(url: str, sri: str) -> str:
+    return (f'<script src="{url}" integrity="{sri}" '
+            f'crossorigin="anonymous"></script>')
+
+def sri_of(data: bytes, sri: str) -> str:
+    algo = sri.split("-", 1)[0]
+    digest = hashlib.new(algo, data).digest()
+    return f"{algo}-" + base64.b64encode(digest).decode()
+
+def vendor_js(root: Path, name: str, url: str, sri: str) -> str:
+    """Fetch a renderer lib once, cache it, and verify it against its SRI.
+
+    The bytes get inlined into a file the user mails out, so a corrupted
+    download or a tampered cache must fail loudly rather than ship.
+    """
+    cache = root / WIKI_DIR / "vendor" / name
+    if cache.exists():
+        data = cache.read_bytes()
+    else:
+        try:
+            with urllib.request.urlopen(url, timeout=60) as r:
+                data = r.read()
+        except Exception as e:
+            sys.exit(f"cannot download {name} ({e}).\nA standalone export "
+                     f"inlines it. Fetch it once by hand:\n"
+                     f"  mkdir -p {cache.parent}\n  curl -fsSL {url} -o {cache}")
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_bytes(data)
+
+    actual = sri_of(data, sri)
+    if actual != sri:
+        sys.exit(f"integrity check failed for {cache}\n  expected {sri}\n"
+                 f"  actual   {actual}\nDelete the file and re-run to refetch.")
+    return data.decode()
+
+def inline_script(js: str) -> str:
+    """Neutralize sequences that would close the enclosing <script> element."""
+    return js.replace("</script", "<\\/script")
+
+def export_html(root: Path) -> tuple[str, str]:
+    wiki = root / WIKI_DIR / "wiki"
+    manifest_path = wiki / "manifest.json"
+    if not manifest_path.exists():
+        sys.exit("no wiki yet — run `repowiki generate` first")
+
+    manifest = json.loads(manifest_path.read_text())
+    pages: dict[str, str] = {}
+    for page in manifest["pages"]:
+        md = wiki / f"{page['id']}.md"
+        if md.exists():
+            pages[page["id"]] = md.read_text()
+    if not pages:
+        sys.exit("no pages to export")
+    manifest["pages"] = [p for p in manifest["pages"] if p["id"] in pages]
+    manifest["files"] = []      # no source browser in a standalone file
+
+    # `<` can't appear raw inside <script type="application/json">.
+    bundle = json.dumps({"manifest": manifest, "pages": pages}) \
+        .replace("<", "\\u003c")
+
+    doc = VIEWER_HTML
+    for name, (url, sri) in VENDOR_JS.items():
+        tag = script_tag(url, sri)
+        if tag not in doc:
+            sys.exit(f"VIEWER_HTML no longer loads {name} from {url} — "
+                     f"update VENDOR_JS to match")
+        doc = doc.replace(
+            tag, "<script>" + inline_script(vendor_js(root, name, url, sri))
+            + "</script>")
+
+    placeholder = '<script id="bundle" type="application/json">null</script>'
+    if placeholder not in doc:
+        sys.exit("VIEWER_HTML is missing the bundle placeholder")
+    doc = doc.replace(
+        placeholder,
+        f'<script id="bundle" type="application/json">{bundle}</script>')
+    doc = doc.replace("<title>repowiki</title>",
+                      f"<title>{html.escape(manifest['repo'])} — wiki</title>")
+    return doc, f"{root.name}-wiki.html"
+
+def export_cmd(root: Path, out: str | None, as_zip: bool) -> None:
+    doc, default_name = export_html(root)
+    dest = Path(out) if out else root / WIKI_DIR / default_name
+    if as_zip:
+        if dest.suffix == ".html":
+            dest = dest.with_suffix(".zip")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        import zipfile
+        with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr(default_name, doc)
+    else:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(doc)
+    kb = dest.stat().st_size / 1024
+    print(f"wrote {dest} ({kb:,.0f} KB) — open it anywhere, no server needed")
+
+# --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
 
@@ -877,6 +1020,10 @@ def main() -> None:
     co.add_argument("--file")
     s = sub.add_parser("serve")
     s.add_argument("--port", type=int, default=8151)
+    e = sub.add_parser("export", help="write a standalone, offline single-file wiki")
+    e.add_argument("--out", help="output path (default .repowiki/<repo>-wiki.html)")
+    e.add_argument("--zip", action="store_true", dest="as_zip",
+                   help="wrap the html in a zip, ready to send")
     c = sub.add_parser("chat")
     c.add_argument("question")
     sub.add_parser("hook")
@@ -906,6 +1053,8 @@ def main() -> None:
         commit_overview(root, cfg, read_page_input(args))
     elif args.cmd == "serve":
         serve(root, args.port)
+    elif args.cmd == "export":
+        export_cmd(root, args.out, args.as_zip)
     elif args.cmd == "chat":
         chat(root, cfg, args.question)
     elif args.cmd == "hook":
