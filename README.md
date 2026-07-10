@@ -61,10 +61,12 @@ verified against their published SRI hashes before they are inlined.
 
 ## How it works
 
-1. `git ls-files` → files are grouped into directory-based modules; top-level
-   packages remain distinct, and large/flat directories are split to respect
-   `max_module_files`.
-2. Each module gets a content hash (git blob hashes + working-tree diff).
+1. `git ls-files` → explicit module rules are applied first, package manifests
+   (`package.json`, `pyproject.toml`, `Cargo.toml`, `pom.xml`, etc.) define
+   semantic boundaries next, and directory grouping handles the remainder.
+2. Relative imports, package identities, and local path dependencies produce a
+   lightweight cross-module dependency graph. Each module hash includes its
+   dependency edges as well as git blob hashes and working-tree changes.
    Only stale modules are regenerated — this is what makes it viable on a
    large monorepo, where a typical commit touches one or two modules.
 3. For each stale module, a `claude -p` agent is launched **with cwd at the
@@ -87,7 +89,20 @@ verified against their published SRI hashes before they are inlined.
 | `max_module_files`  | `60`       | split threshold; lower = more, smaller pages   |
 | `max_context_bytes` | `90000`    | per-module budget for the non-agentic backends |
 | `include`/`exclude` | see file   | glob filters over `git ls-files`; AI-assistant config (`.claude/`, `.cursor/`, `CLAUDE.md`, `AGENTS.md`, …) is excluded by default |
+| `modules`           | `[]`       | optional explicit module definitions applied before automatic discovery |
 | `claude_args`       | `[]`       | extra flags appended to `claude -p`            |
+
+Explicit modules use ordered include/exclude globs. Matching files are removed
+from automatic discovery; overlaps and empty matches fail fast:
+
+```json
+{
+  "modules": [
+    {"name": "billing", "include": ["services/billing/**", "shared/money/**"]},
+    {"name": "web", "include": "apps/web/**", "exclude": "apps/web/e2e/**"}
+  ]
+}
+```
 
 ## Notes for a large monorepo (~1M lines)
 

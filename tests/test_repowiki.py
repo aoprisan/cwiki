@@ -3,8 +3,8 @@ import io
 import json
 import tempfile
 import unittest
-from unittest import mock
 from pathlib import Path
+from unittest import mock
 
 import repowiki
 
@@ -56,6 +56,161 @@ class ModuleGroupingTests(unittest.TestCase):
         self.assertEqual(len({m.page_id for m in modules}), 2)
 
 
+class SemanticDiscoveryTests(unittest.TestCase):
+    def write(self, root: Path, rel: str, text: str = "") -> None:
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def test_package_manifests_define_modules_and_dependencies(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.write(root, "packages/core/package.json",
+                       '{"name":"@example/core"}')
+            self.write(root, "packages/core/src/index.ts", "export const x = 1")
+            self.write(root, "packages/web/package.json",
+                       '{"name":"@example/web","dependencies":'
+                       '{"@example/core":"workspace:*"}}')
+            self.write(root, "packages/web/src/index.ts",
+                       'import { x } from "@example/core"')
+            files = sorted(str(p.relative_to(root)) for p in root.rglob("*")
+                           if p.is_file())
+            modules = repowiki.discover_modules(
+                root, files, dict(repowiki.DEFAULT_CONFIG))
+            self.assertEqual([m.name for m in modules],
+                             ["packages/core", "packages/web"])
+            graph = repowiki.module_dependency_graph(root, modules)
+            self.assertEqual(graph["packages/web"], ["packages/core"])
+            self.assertEqual(graph["packages/core"], [])
+            output = io.StringIO()
+            cfg = dict(repowiki.DEFAULT_CONFIG)
+            with contextlib.redirect_stdout(output):
+                repowiki.plan_cmd(root, cfg, False)
+            plan = json.loads(output.getvalue())
+            self.assertEqual(plan["dependencies"]["packages/web"],
+                             ["packages/core"])
+            web = next(item for item in plan["stale"]
+                       if item["module"] == "packages/web")
+            self.assertIn("- packages/core", web["prompt"])
+
+    def test_root_package_keeps_source_and_tests_together(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.write(root, "package.json", '{"name":"single-app"}')
+            self.write(root, "src/app.ts")
+            self.write(root, "tests/app.test.ts")
+            files = ["package.json", "src/app.ts", "tests/app.test.ts"]
+            modules = repowiki.discover_modules(
+                root, files, dict(repowiki.DEFAULT_CONFIG))
+            self.assertEqual([m.name for m in modules], ["(root)"])
+            self.assertEqual(set(modules[0].files), set(files))
+
+    def test_nested_package_manifest_owns_its_subtree(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.write(root, "apps/main/package.json", '{"name":"main"}')
+            self.write(root, "apps/main/src/app.ts")
+            self.write(root, "apps/main/tools/package.json", '{"name":"tools"}')
+            self.write(root, "apps/main/tools/index.ts")
+            files = sorted(str(p.relative_to(root)) for p in root.rglob("*")
+                           if p.is_file())
+            modules = repowiki.discover_modules(
+                root, files, dict(repowiki.DEFAULT_CONFIG))
+            by_name = {m.name: m.files for m in modules}
+            self.assertEqual(set(by_name), {"apps/main", "apps/main/tools"})
+            self.assertNotIn("apps/main/tools/index.ts", by_name["apps/main"])
+
+    def test_explicit_modules_override_automatic_boundaries(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.write(root, "apps/web/package.json", '{"name":"web"}')
+            self.write(root, "apps/web/src/app.ts")
+            self.write(root, "libs/core/package.json", '{"name":"core"}')
+            files = sorted(str(p.relative_to(root)) for p in root.rglob("*")
+                           if p.is_file())
+            cfg = dict(repowiki.DEFAULT_CONFIG)
+            cfg["modules"] = [{"name": "frontend", "include": "apps/web/**"}]
+            modules = repowiki.discover_modules(root, files, cfg)
+            self.assertEqual([m.name for m in modules], ["frontend", "libs/core"])
+
+    def test_overlapping_explicit_modules_fail_fast(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.write(root, "src/app.py")
+            cfg = dict(repowiki.DEFAULT_CONFIG)
+            cfg["modules"] = [
+                {"name": "one", "include": "src/**"},
+                {"name": "two", "include": "src/app.py"},
+            ]
+            with self.assertRaisesRegex(ValueError, "overlap"):
+                repowiki.discover_modules(root, ["src/app.py"], cfg)
+
+    def test_relative_import_connects_explicit_modules(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.write(root, "apps/web/index.ts",
+                       'import { value } from "../../libs/core/index"')
+            self.write(root, "libs/core/index.ts", "export const value = 1")
+            files = ["apps/web/index.ts", "libs/core/index.ts"]
+            cfg = dict(repowiki.DEFAULT_CONFIG)
+            cfg["modules"] = [
+                {"name": "web", "include": "apps/web/**"},
+                {"name": "core", "include": "libs/core/**"},
+            ]
+            modules = repowiki.discover_modules(root, files, cfg)
+            graph = repowiki.module_dependency_graph(root, modules)
+            self.assertEqual(graph["web"], ["core"])
+
+    def test_absolute_python_import_connects_local_module(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.write(root, "repowiki.py", "VALUE = 1")
+            self.write(root, "tests/test_repowiki.py", "import repowiki")
+            files = ["repowiki.py", "tests/test_repowiki.py"]
+            modules = repowiki.group_modules(files, 60)
+            graph = repowiki.module_dependency_graph(root, modules)
+            self.assertEqual(graph["tests"], ["(root)"])
+
+    def test_mock_generation_persists_dependency_metadata(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.write(root, "packages/core/package.json",
+                       '{"name":"@example/core"}')
+            self.write(root, "packages/core/index.ts", "export const x = 1")
+            self.write(root, "packages/web/package.json",
+                       '{"name":"@example/web","dependencies":'
+                       '{"@example/core":"workspace:*"}}')
+            self.write(root, "packages/web/index.ts",
+                       'import { x } from "@example/core"')
+            repowiki.cmd_init(root)
+            cfg = repowiki.load_config(root)
+            cfg["backend"] = "mock"
+            repowiki.generate(root, cfg, full=False, quiet=True)
+            state = repowiki.load_state(root)
+            self.assertEqual(state["modules"]["packages/web"]["dependencies"],
+                             ["packages/core"])
+            manifest = json.loads(
+                (root / ".repowiki/wiki/manifest.json").read_text())
+            web = next(page for page in manifest["pages"]
+                       if page["module"] == "packages/web")
+            self.assertEqual(web["dependencies"], ["packages/core"])
+
+    def test_maven_artifact_dependencies_map_to_local_module(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.write(root, "modules/core/pom.xml",
+                       "<project><artifactId>core</artifactId></project>")
+            self.write(root, "modules/api/pom.xml",
+                       "<project><artifactId>api</artifactId><dependencies>"
+                       "<dependency><artifactId>core</artifactId></dependency>"
+                       "</dependencies></project>")
+            files = ["modules/api/pom.xml", "modules/core/pom.xml"]
+            modules = repowiki.discover_modules(
+                root, files, dict(repowiki.DEFAULT_CONFIG))
+            graph = repowiki.module_dependency_graph(root, modules)
+            self.assertEqual(graph["modules/api"], ["modules/core"])
+
+
 class WorkflowTests(unittest.TestCase):
     def test_init_creates_gitignore(self):
         with tempfile.TemporaryDirectory() as td:
@@ -87,13 +242,14 @@ class WorkflowTests(unittest.TestCase):
             repowiki.cmd_init(root)
             cfg = repowiki.load_config(root)
             module = repowiki.current_modules(root, cfg)[0]
+            graph = repowiki.module_dependency_graph(root, [module])
             wiki = root / ".repowiki/wiki"
             wiki.mkdir(parents=True)
             (wiki / f"{module.page_id}.md").write_text(
                 valid_module_page(module.name, "app.py"))
             repowiki.save_state(root, {"modules": {module.name: {
                 "page_id": module.page_id,
-                "hash": repowiki.git_hash_of(root, module.files),
+                "hash": repowiki.module_hash(root, module, graph[module.name]),
             }}})
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
@@ -110,7 +266,8 @@ class WorkflowTests(unittest.TestCase):
             repowiki.cmd_init(root)
             cfg = repowiki.load_config(root)
             module = repowiki.current_modules(root, cfg)[0]
-            expected = repowiki.git_hash_of(root, module.files)
+            graph = repowiki.module_dependency_graph(root, [module])
+            expected = repowiki.module_hash(root, module, graph[module.name])
             source.write_text("print('after')\n")
             with self.assertRaises(SystemExit) as raised:
                 repowiki.commit_page(

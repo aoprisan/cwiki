@@ -38,6 +38,7 @@ import html
 import http.server
 import json
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -46,6 +47,7 @@ import sys
 import time
 import urllib.request
 import urllib.parse
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -74,6 +76,7 @@ DEFAULT_CONFIG = {
         ".mcp.json",
     ],
     "include": [],                       # if non-empty, only these globs
+    "modules": [],                       # explicit {name, include, exclude?}
     "claude_args": [],                   # extra args for `claude -p`
     "timeout_seconds": 900,
     "source_link": "local",              # local = served source browser
@@ -183,19 +186,126 @@ def group_modules(files: list[str], max_files: int) -> list[Module]:
             bucket(prefix + d + "/", sub)
 
     bucket("", files, split_top=any("/" in f for f in files))
-    result = [m for m in modules if m.files]
+    return ensure_unique_page_ids([m for m in modules if m.files])
 
-    # Sanitizing names can collide (for example `a.b` and `a-b`). Preserve
-    # readable IDs for the common case and suffix only actual collisions.
+def ensure_unique_page_ids(modules: list[Module]) -> list[Module]:
+    """Disambiguate page IDs without making normal module URLs noisy."""
     by_id: dict[str, list[Module]] = {}
-    for mod in result:
+    for mod in modules:
+        mod._page_id = None
         by_id.setdefault(mod.page_id, []).append(mod)
     for page_id, colliding in by_id.items():
         if len(colliding) > 1:
             for mod in colliding:
                 suffix = hashlib.sha256(mod.name.encode()).hexdigest()[:8]
                 mod._page_id = f"{page_id}-{suffix}"
-    return result
+    return modules
+
+PACKAGE_MARKERS = {
+    "package.json", "pyproject.toml", "Cargo.toml", "go.mod", "pom.xml",
+    "build.gradle", "build.gradle.kts", "settings.gradle",
+    "settings.gradle.kts", "build.sbt", "Gemfile",
+    "composer.json", "mix.exs", "Package.swift",
+}
+
+def _patterns(value: object, field_name: str) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list) and all(isinstance(v, str) for v in value):
+        return value
+    raise ValueError(f"module {field_name!r} must be a string or list of strings")
+
+def root_is_package(root: Path, files: set[str]) -> bool:
+    """Distinguish an actual root package from a workspace-only manifest."""
+    if "package.json" in files:
+        try:
+            package = json.loads(_read_small(root, "package.json"))
+            if package.get("name") and not package.get("workspaces"):
+                return True
+        except (json.JSONDecodeError, AttributeError):
+            pass
+    if "Cargo.toml" in files:
+        text = _read_small(root, "Cargo.toml")
+        if re.search(r"(?m)^\[package\]\s*$", text):
+            return True
+    if "pom.xml" in files:
+        text = _read_small(root, "pom.xml")
+        if "<artifactId>" in text and "<modules>" not in text:
+            return True
+    return any(marker in files for marker in (
+        "pyproject.toml", "go.mod", "Gemfile", "composer.json", "mix.exs",
+        "Package.swift", "build.gradle", "build.gradle.kts", "build.sbt"))
+
+def discover_modules(root: Path, files: list[str], cfg: dict) -> list[Module]:
+    """Apply explicit modules, package boundaries, then directory fallback."""
+    remaining = set(files)
+    modules: list[Module] = []
+    claimed: dict[str, str] = {}
+    specs = cfg.get("modules", [])
+    if not isinstance(specs, list):
+        raise ValueError("config 'modules' must be a list")
+
+    for spec in specs:
+        if not isinstance(spec, dict) or not isinstance(spec.get("name"), str):
+            raise ValueError("each explicit module needs a string 'name'")
+        name = spec["name"].strip()
+        if not name:
+            raise ValueError("explicit module names cannot be empty")
+        includes = _patterns(spec.get("include", []), "include")
+        if not includes:
+            raise ValueError(f"explicit module {name!r} needs include patterns")
+        excludes = _patterns(spec.get("exclude", []), "exclude")
+        selected = sorted(
+            f for f in files
+            if any(fnmatch.fnmatch(f, pattern) for pattern in includes)
+            and not any(fnmatch.fnmatch(f, pattern) for pattern in excludes))
+        if not selected:
+            raise ValueError(f"explicit module {name!r} matches no files")
+        overlap = [f for f in selected if f in claimed]
+        if overlap:
+            other = claimed[overlap[0]]
+            raise ValueError(
+                f"explicit modules {other!r} and {name!r} overlap at {overlap[0]}")
+        for f in selected:
+            claimed[f] = name
+        remaining.difference_update(selected)
+        modules.append(Module(name, selected))
+
+    # A package manifest below the repository root defines a semantic module.
+    # Nested manifests win because files are assigned to the deepest boundary.
+    boundaries = sorted({
+        str(Path(f).parent).replace("\\", "/")
+        for f in remaining
+        if Path(f).name in PACKAGE_MARKERS and str(Path(f).parent) != "."
+    }, key=lambda p: (-p.count("/"), p))
+    boundary_files: dict[str, list[str]] = {boundary: [] for boundary in boundaries}
+    for f in sorted(remaining):
+        boundary = next(
+            (b for b in boundaries if f == b or f.startswith(b + "/")), None)
+        if boundary is not None:
+            boundary_files[boundary].append(f)
+    for boundary in sorted(boundary_files):
+        selected = boundary_files[boundary]
+        if not selected:
+            continue
+        remaining.difference_update(selected)
+        if len(selected) <= cfg["max_module_files"]:
+            modules.append(Module(boundary, selected))
+        else:
+            modules.extend(group_modules(selected, cfg["max_module_files"]))
+
+    if remaining and root_is_package(root, remaining) \
+            and len(remaining) <= cfg["max_module_files"]:
+        modules.append(Module("(root)", sorted(remaining)))
+        remaining.clear()
+    modules.extend(group_modules(sorted(remaining), cfg["max_module_files"]))
+    names: set[str] = set()
+    for mod in modules:
+        if mod.name in names:
+            raise ValueError(
+                f"module name {mod.name!r} is duplicated; adjust config patterns")
+        names.add(mod.name)
+    return ensure_unique_page_ids(modules)
 
 def git_hash_of(root: Path, files: list[str]) -> str:
     """Stable content hash for a set of files (uses git blob hashes if available)."""
@@ -220,6 +330,188 @@ def git_hash_of(root: Path, files: list[str]) -> str:
         except OSError:
             pass
     return h.hexdigest()[:16]
+
+SOURCE_EXTENSIONS = (".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".rs",
+                     ".go", ".java", ".kt", ".rb", ".php", ".scala")
+RELATIVE_IMPORT_RE = re.compile(
+    r"(?:\bfrom\s+|\brequire\(\s*|\bimport\(\s*|@import\s+)"
+    r"[\"'](\.{1,2}/[^\"']+)[\"']")
+IMPORT_VALUE_RE = re.compile(
+    r"(?:\bfrom\s+|\brequire\(\s*|\bimport\(\s*|@import\s+)"
+    r"[\"']([^\"']+)[\"']")
+SIDE_EFFECT_IMPORT_RE = re.compile(r"\bimport\s+[\"']([^\"']+)[\"']")
+PYTHON_IMPORT_RE = re.compile(
+    r"^\s*(?:from|import)\s+([A-Za-z_][A-Za-z0-9_.]*)", re.M)
+PYTHON_RELATIVE_RE = re.compile(
+    r"^\s*from\s+(\.+[A-Za-z0-9_.]*)\s+import\s+", re.M)
+QUOTED_VALUE_RE = re.compile(r"[\"']([^\"'\n]+)[\"']")
+
+def _read_small(root: Path, rel: str) -> str:
+    try:
+        path = root / rel
+        if path.stat().st_size > 1_000_000:
+            return ""
+        return path.read_text(errors="replace")
+    except OSError:
+        return ""
+
+def module_identities(root: Path, mod: Module) -> set[str]:
+    """Extract importable package names from manifests owned by a module."""
+    identities: set[str] = set()
+    for rel in mod.files:
+        name = Path(rel).name
+        if name not in PACKAGE_MARKERS:
+            continue
+        text = _read_small(root, rel)
+        if name in ("package.json", "composer.json"):
+            try:
+                value = json.loads(text).get("name")
+                if isinstance(value, str):
+                    identities.add(value)
+            except (json.JSONDecodeError, AttributeError):
+                pass
+        elif name in ("pyproject.toml", "Cargo.toml"):
+            sections = ("project", "tool.poetry") if name == "pyproject.toml" \
+                else ("package",)
+            for section in sections:
+                match = re.search(
+                    rf"(?ms)^\[{re.escape(section)}\]\s*(.*?)(?=^\[|\Z)", text)
+                if match:
+                    value = re.search(
+                        r"(?m)^\s*name\s*=\s*[\"']([^\"']+)", match.group(1))
+                    if value:
+                        identities.add(value.group(1))
+        elif name == "go.mod":
+            match = re.search(r"(?m)^\s*module\s+(\S+)", text)
+            if match:
+                identities.add(match.group(1))
+        elif name == "pom.xml":
+            try:
+                artifact = ET.fromstring(text).find("{*}artifactId")
+                if artifact is not None and artifact.text:
+                    identities.add(artifact.text.strip())
+            except ET.ParseError:
+                pass
+        elif name == "build.sbt":
+            identities.update(re.findall(
+                r"(?m)^\s*(?:ThisBuild\s*/\s*)?name\s*:=\s*[\"']([^\"']+)", text))
+        elif name == "mix.exs":
+            identities.update(re.findall(r"\bapp:\s*:([a-zA-Z0-9_]+)", text))
+        elif name in ("settings.gradle", "settings.gradle.kts"):
+            identities.update(re.findall(
+                r"\brootProject\.name\s*=\s*[\"']([^\"']+)", text))
+    return {identity for identity in identities if len(identity) >= 2}
+
+def _target_owner(source: str, spec: str,
+                  file_owner: dict[str, str]) -> str | None:
+    raw = spec.split("?", 1)[0].split("#", 1)[0]
+    base = posixpath.normpath(posixpath.join(posixpath.dirname(source), raw))
+    candidates = [base]
+    stem, ext = posixpath.splitext(base)
+    if ext:
+        candidates.extend(stem + candidate_ext for candidate_ext in SOURCE_EXTENSIONS)
+    else:
+        candidates.extend(base + candidate_ext for candidate_ext in SOURCE_EXTENSIONS)
+        candidates.extend(posixpath.join(base, "index" + candidate_ext)
+                          for candidate_ext in SOURCE_EXTENSIONS)
+        candidates.append(posixpath.join(base, "__init__.py"))
+    return next((file_owner[c] for c in candidates if c in file_owner), None)
+
+def _python_relative_owner(source: str, spec: str,
+                           file_owner: dict[str, str]) -> str | None:
+    dots = len(spec) - len(spec.lstrip("."))
+    suffix = spec[dots:].replace(".", "/")
+    base = posixpath.dirname(source)
+    for _ in range(max(0, dots - 1)):
+        base = posixpath.dirname(base)
+    target = posixpath.join(base, suffix) if suffix else base
+    candidates = [target + ".py", posixpath.join(target, "__init__.py")]
+    return next((file_owner[c] for c in candidates if c in file_owner), None)
+
+def _python_absolute_owner(spec: str,
+                           file_owner: dict[str, str]) -> str | None:
+    target = spec.replace(".", "/")
+    candidates = [target + ".py", posixpath.join(target, "__init__.py")]
+    return next((file_owner[c] for c in candidates if c in file_owner), None)
+
+def module_dependency_graph(root: Path,
+                            modules: list[Module]) -> dict[str, list[str]]:
+    """Infer cross-module edges from relative imports and package identities."""
+    file_owner = {f: mod.name for mod in modules for f in mod.files}
+    identity_owners: dict[str, set[str]] = {}
+    for mod in modules:
+        for identity in module_identities(root, mod):
+            identity_owners.setdefault(identity, set()).add(mod.name)
+    identities = {identity: next(iter(owners))
+                  for identity, owners in identity_owners.items()
+                  if len(owners) == 1}
+    graph: dict[str, set[str]] = {mod.name: set() for mod in modules}
+
+    for mod in modules:
+        for rel in mod.files:
+            path = Path(rel)
+            if path.suffix.lower() not in SOURCE_EXTENSIONS \
+                    and path.name not in PACKAGE_MARKERS:
+                continue
+            text = _read_small(root, rel)
+            if not text:
+                continue
+            for spec in RELATIVE_IMPORT_RE.findall(text):
+                owner = _target_owner(rel, spec, file_owner)
+                if owner and owner != mod.name:
+                    graph[mod.name].add(owner)
+            for spec in PYTHON_RELATIVE_RE.findall(text):
+                owner = _python_relative_owner(rel, spec, file_owner)
+                if owner and owner != mod.name:
+                    graph[mod.name].add(owner)
+
+            specs = set(IMPORT_VALUE_RE.findall(text))
+            specs.update(SIDE_EFFECT_IMPORT_RE.findall(text))
+            python_specs = set(PYTHON_IMPORT_RE.findall(text))
+            specs.update(python_specs)
+            if path.name in PACKAGE_MARKERS:
+                specs.update(QUOTED_VALUE_RE.findall(text))
+            for spec in python_specs:
+                owner = _python_absolute_owner(spec, file_owner)
+                if owner and owner != mod.name:
+                    graph[mod.name].add(owner)
+            for spec in specs:
+                for identity, owner in identities.items():
+                    if owner == mod.name:
+                        continue
+                    if spec == identity or spec.startswith(identity + "/") \
+                            or spec.startswith(identity + "."):
+                        graph[mod.name].add(owner)
+
+            # Local path dependencies in Cargo/pyproject-style manifests.
+            if Path(rel).name in PACKAGE_MARKERS:
+                if Path(rel).name == "pom.xml":
+                    try:
+                        document = ET.fromstring(text)
+                        artifacts = document.findall(
+                            ".//{*}dependencies/{*}dependency/{*}artifactId")
+                        for artifact in artifacts:
+                            identity = (artifact.text or "").strip()
+                            owner = identities.get(identity)
+                            if owner and owner != mod.name:
+                                graph[mod.name].add(owner)
+                    except ET.ParseError:
+                        pass
+                for path_spec in re.findall(
+                        r"\bpath\s*=\s*[\"']([^\"']+)[\"']", text):
+                    target = posixpath.normpath(posixpath.join(
+                        posixpath.dirname(rel), path_spec)).rstrip("/")
+                    owner = next((candidate.name for candidate in modules
+                                  if candidate.name != mod.name and any(
+                                      f == target or f.startswith(target + "/")
+                                      for f in candidate.files)), None)
+                    if owner:
+                        graph[mod.name].add(owner)
+    return {name: sorted(dependencies) for name, dependencies in graph.items()}
+
+def module_hash(root: Path, mod: Module, dependencies: list[str]) -> str:
+    value = git_hash_of(root, mod.files) + "\0" + "\0".join(dependencies)
+    return hashlib.sha256(value.encode()).hexdigest()[:16]
 
 # --------------------------------------------------------------------------
 # LLM backends
@@ -299,6 +591,9 @@ module before writing anything. Do not guess; if something is unclear, say so.
 MODULE: {name}
 FILES IN THIS MODULE:
 {filelist}
+
+HEURISTIC CROSS-MODULE DEPENDENCIES (verify against the code):
+{dependency_hints}
 
 Write a single Markdown wiki page with EXACTLY this shape:
 
@@ -404,12 +699,19 @@ WIKI PAGES:
 # Generation
 # --------------------------------------------------------------------------
 
-def build_module_prompt(root: Path, mod: Module, cfg: dict) -> str:
+def dependency_hints(dependencies: list[str]) -> str:
+    return ("\n".join(f"- {name}" for name in dependencies)
+            if dependencies else "- none detected")
+
+def build_module_prompt(root: Path, mod: Module, cfg: dict,
+                        dependencies: list[str]) -> str:
     filelist = "\n".join(f"- {f}" for f in mod.files[:400])
     example = mod.files[0] if mod.files else "src/main.rs"
     if cfg["backend"] in ("claude",):
         return MODULE_PROMPT_AGENT.format(name=mod.name, filelist=filelist,
-                                          example=example)
+                                          example=example,
+                                          dependency_hints=dependency_hints(
+                                              dependencies))
     # inline contents for context-style backends
     budget = cfg["max_context_bytes"]
     per_file = max(2000, budget // max(1, len(mod.files)))
@@ -429,6 +731,8 @@ def build_module_prompt(root: Path, mod: Module, cfg: dict) -> str:
         used += len(block)
     return MODULE_PROMPT_CONTEXT.format(name=mod.name, filelist=filelist,
                                         example=example,
+                                        dependency_hints=dependency_hints(
+                                            dependencies),
                                         contents="".join(chunks))
 
 def extract_summary(md: str) -> str:
@@ -490,7 +794,8 @@ def validate_page(md: str, *, module: Module | None = None,
 def generate(root: Path, cfg: dict, full: bool, quiet: bool) -> None:
     t0 = time.time()
     files = list_files(root, cfg)
-    modules = group_modules(files, cfg["max_module_files"])
+    modules = discover_modules(root, files, cfg)
+    graph = module_dependency_graph(root, modules)
     state = load_state(root)
     wiki = root / WIKI_DIR / "wiki"
     wiki.mkdir(parents=True, exist_ok=True)
@@ -498,7 +803,7 @@ def generate(root: Path, cfg: dict, full: bool, quiet: bool) -> None:
     stale: list[tuple[Module, str]] = []
     fresh_names = set()
     for mod in modules:
-        h = git_hash_of(root, mod.files)
+        h = module_hash(root, mod, graph[mod.name])
         prev = state["modules"].get(mod.name, {})
         if full or prev.get("hash") != h or not (wiki / f"{mod.page_id}.md").exists():
             stale.append((mod, h))
@@ -522,7 +827,7 @@ def generate(root: Path, cfg: dict, full: bool, quiet: bool) -> None:
     def work(item: tuple[Module, str]) -> None:
         mod, h = item
         try:
-            prompt = build_module_prompt(root, mod, cfg)
+            prompt = build_module_prompt(root, mod, cfg, graph[mod.name])
             md = call_llm(prompt, cfg, root)
             if not md.strip().startswith("#"):
                 md = f"# {mod.name}\n\n{md}"
@@ -531,7 +836,8 @@ def generate(root: Path, cfg: dict, full: bool, quiet: bool) -> None:
             state["modules"][mod.name] = {
                 "hash": h, "page_id": mod.page_id,
                 "summary": extract_summary(md),
-                "files": mod.files, "generated_at": int(time.time()),
+                "files": mod.files, "dependencies": graph[mod.name],
+                "generated_at": int(time.time()),
             }
             if not quiet:
                 print(f"  ✓ {mod.name}")
@@ -544,12 +850,18 @@ def generate(root: Path, cfg: dict, full: bool, quiet: bool) -> None:
         with cf.ThreadPoolExecutor(max_workers=cfg["workers"]) as ex:
             list(ex.map(work, stale))
 
+    for mod in modules:
+        if mod.name in state["modules"]:
+            state["modules"][mod.name]["dependencies"] = graph[mod.name]
+
     # Overview page: regenerate whenever anything changed (or missing).
     overview_path = wiki / "overview.md"
     need_overview = bool(stale or full or not overview_path.exists())
     if need_overview and not errors:
         summaries = "\n".join(
-            f"- **{name}**: {info.get('summary','(no summary)')}"
+            f"- **{name}** (depends on: "
+            f"{', '.join(graph.get(name, [])) or 'none detected'}): "
+            f"{info.get('summary','(no summary)')}"
             for name, info in sorted(state["modules"].items()))
         try:
             md = call_llm(OVERVIEW_PROMPT.format(repo=root.name,
@@ -582,6 +894,7 @@ def write_manifest(root: Path, state: dict, files: list[str]) -> None:
         pages.append({"id": info["page_id"], "title": name,
                       "summary": info.get("summary", ""),
                       "generated_at": info.get("generated_at", 0),
+                      "dependencies": info.get("dependencies", []),
                       "module": name})
     manifest = {"repo": root.name, "generated": int(time.time()),
                 "pages": pages, "files": files}
@@ -590,10 +903,11 @@ def write_manifest(root: Path, state: dict, files: list[str]) -> None:
 
 def status(root: Path, cfg: dict) -> None:
     files = list_files(root, cfg)
-    modules = group_modules(files, cfg["max_module_files"])
+    modules = discover_modules(root, files, cfg)
+    graph = module_dependency_graph(root, modules)
     state = load_state(root)
     for mod in modules:
-        h = git_hash_of(root, mod.files)
+        h = module_hash(root, mod, graph[mod.name])
         prev = state["modules"].get(mod.name, {})
         mark = "fresh" if prev.get("hash") == h else "STALE"
         print(f"  [{mark}] {mod.name}  ({len(mod.files)} files)")
@@ -610,11 +924,15 @@ def status(root: Path, cfg: dict) -> None:
 # --------------------------------------------------------------------------
 
 def current_modules(root: Path, cfg: dict) -> list[Module]:
-    return group_modules(list_files(root, cfg), cfg["max_module_files"])
+    files = list_files(root, cfg)
+    return discover_modules(root, files, cfg)
 
-def module_snapshot_hash(root: Path, modules: list[Module]) -> str:
+def module_snapshot_hash(root: Path, modules: list[Module],
+                         graph: dict[str, list[str]] | None = None) -> str:
+    graph = graph or module_dependency_graph(root, modules)
     snapshot = "\n".join(
-        f"{mod.name}\0{git_hash_of(root, mod.files)}" for mod in modules)
+        f"{mod.name}\0{module_hash(root, mod, graph[mod.name])}"
+        for mod in modules)
     return hashlib.sha256(snapshot.encode()).hexdigest()[:16]
 
 def removed_modules(state: dict, modules: list[Module]) -> list[tuple[str, str]]:
@@ -636,12 +954,14 @@ def plan_cmd(root: Path, cfg: dict, full: bool) -> None:
     state = load_state(root)
     wiki = root / WIKI_DIR / "wiki"
     modules = current_modules(root, cfg)
+    graph = module_dependency_graph(root, modules)
     removed = removed_modules(state, modules)
     out = {"repo": root.name, "wiki_dir": str(wiki), "stale": [],
            "fresh": [], "removed": [name for name, _ in removed],
-           "overview_hash": module_snapshot_hash(root, modules)}
+           "dependencies": graph,
+           "overview_hash": module_snapshot_hash(root, modules, graph)}
     for mod in modules:
-        h = git_hash_of(root, mod.files)
+        h = module_hash(root, mod, graph[mod.name])
         prev = state["modules"].get(mod.name, {})
         if full or prev.get("hash") != h \
                 or not (wiki / f"{mod.page_id}.md").exists():
@@ -649,9 +969,11 @@ def plan_cmd(root: Path, cfg: dict, full: bool) -> None:
             out["stale"].append({
                 "module": mod.name, "page_id": mod.page_id,
                 "files": mod.files, "hash": h,
+                "dependencies": graph[mod.name],
                 "prompt": MODULE_PROMPT_AGENT.format(
                     name=mod.name, filelist=filelist,
-                    example=mod.files[0] if mod.files else "src/main.rs"),
+                    example=mod.files[0] if mod.files else "src/main.rs",
+                    dependency_hints=dependency_hints(graph[mod.name])),
             })
         else:
             out["fresh"].append(mod.name)
@@ -668,13 +990,14 @@ def read_page_input(args) -> str:
 def commit_page(root: Path, cfg: dict, module: str, md: str,
                 expected_hash: str | None = None) -> None:
     modules = current_modules(root, cfg)
+    graph = module_dependency_graph(root, modules)
     match = next((m for m in modules if m.name == module), None)
     if match is None:
         sys.exit(f"unknown module {module!r} — run `repowiki plan` for the "
                  f"current module list")
     if not md.strip().startswith("#"):
         md = f"# {module}\n\n{md}"
-    current_hash = git_hash_of(root, match.files)
+    current_hash = module_hash(root, match, graph[match.name])
     if expected_hash is not None and current_hash != expected_hash:
         sys.exit(f"module {module!r} changed after planning — run `repowiki "
                  f"plan` again (expected {expected_hash}, found {current_hash})")
@@ -690,9 +1013,13 @@ def commit_page(root: Path, cfg: dict, module: str, md: str,
     state["modules"][module] = {
         "hash": current_hash, "page_id": match.page_id,
         "summary": extract_summary(md), "files": match.files,
+        "dependencies": graph[match.name],
         "generated_at": int(time.time()),
     }
     prune_removed(root, state, modules)
+    for current in modules:
+        if current.name in state["modules"]:
+            state["modules"][current.name]["dependencies"] = graph[current.name]
     save_state(root, state)
     write_manifest(root, state, list_files(root, cfg))
     write_viewer(root)
@@ -702,18 +1029,22 @@ def overview_prompt(root: Path) -> None:
     cfg = load_config(root)
     state = load_state(root)
     modules = current_modules(root, cfg)
+    graph = module_dependency_graph(root, modules)
     current = {m.name for m in modules}
     active = {name: info for name, info in state["modules"].items()
               if name in current}
     if not active:
         sys.exit("no module pages yet — commit module pages first")
     stale = [m.name for m in modules
-             if active.get(m.name, {}).get("hash") != git_hash_of(root, m.files)]
+             if active.get(m.name, {}).get("hash")
+             != module_hash(root, m, graph[m.name])]
     if stale:
         sys.exit("module pages are stale or missing — commit them first: "
                  + ", ".join(stale))
     summaries = "\n".join(
-        f"- **{name}**: {info.get('summary', '(no summary)')}"
+        f"- **{name}** (depends on: "
+        f"{', '.join(graph.get(name, [])) or 'none detected'}): "
+        f"{info.get('summary', '(no summary)')}"
         for name, info in sorted(active.items()))
     print(OVERVIEW_PROMPT.format(repo=root.name, summaries=summaries))
 
@@ -721,7 +1052,8 @@ def commit_overview(root: Path, cfg: dict, md: str,
                     expected_hash: str | None = None) -> None:
     state = load_state(root)
     modules = current_modules(root, cfg)
-    current_hash = module_snapshot_hash(root, modules)
+    graph = module_dependency_graph(root, modules)
+    current_hash = module_snapshot_hash(root, modules, graph)
     if expected_hash is not None and current_hash != expected_hash:
         sys.exit("repository changed after planning the overview — re-plan "
                  f"(expected {expected_hash}, found {current_hash})")
@@ -732,6 +1064,9 @@ def commit_overview(root: Path, cfg: dict, md: str,
     wiki = root / WIKI_DIR / "wiki"
     wiki.mkdir(parents=True, exist_ok=True)
     prune_removed(root, state, modules)
+    for current in modules:
+        if current.name in state["modules"]:
+            state["modules"][current.name]["dependencies"] = graph[current.name]
     (wiki / "overview.md").write_text(md)
     save_state(root, state)
     write_manifest(root, state, list_files(root, cfg))
@@ -751,7 +1086,8 @@ def chat(root: Path, cfg: dict, question: str) -> None:
 
     def score(name: str, info: dict) -> int:
         hay = (name + " " + info.get("summary", "") +
-               " " + " ".join(info.get("files", []))).lower()
+               " " + " ".join(info.get("files", [])) +
+               " " + " ".join(info.get("dependencies", []))).lower()
         return sum(1 for t in qterms if t in hay)
 
     ranked = sorted(state["modules"].items(), key=lambda kv: -score(*kv))
@@ -1070,7 +1406,8 @@ async function getSearchIndex(){
       const plain=md.replace(/```[a-zA-Z0-9_-]*\n/g," ").replace(/```/g," ")
         .replace(/[#*`|<>\[\]()]/g," ")
         .replace(/\s+/g," ").trim();
-      return {page:p, plain, hay:(p.module+" "+(p.summary||"")+" "+plain).toLowerCase()};
+      return {page:p, plain, hay:(p.module+" "+(p.summary||"")+" "+
+        (p.dependencies||[]).join(" ")+" "+plain).toLowerCase()};
     }));
   }
   return searchIndex;

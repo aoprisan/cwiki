@@ -34,10 +34,12 @@ If `.repowiki/config.json` does not exist:
 python3 "$RW" init
 ```
 
-Defaults are sane. For huge repos or unusual layouts, `exclude`/`include`
-globs and `max_module_files` in `.repowiki/config.json` control module
-granularity — adjust only if the plan in step 2 looks wrong (e.g. one
-giant module, or hundreds of tiny ones).
+Defaults discover package boundaries from common manifests. For huge repos or
+unusual layouts, `exclude`/`include` globs, explicit `modules`, and
+`max_module_files` in `.repowiki/config.json` control granularity. Adjust only
+if the plan in step 2 looks wrong (e.g. one giant module, unrelated packages
+combined, or hundreds of tiny ones). Explicit module entries use `name`,
+`include`, and optional `exclude` globs; matching files cannot overlap.
 
 ### 2. Plan
 
@@ -46,10 +48,12 @@ python3 "$RW" plan          # add --full to force everything stale
 ```
 
 This prints JSON: `stale` (modules needing pages, each with `module`,
-`page_id`, `hash`, `files`, and a ready-to-use `prompt`), `fresh` (up to
-date), `removed`, `overview_hash`, and `overview_stale`. If `stale` is empty and
-`overview_stale` is false, tell the user the wiki is current and skip to
-step 5. Removed modules or a missing overview still require step 4.
+`page_id`, `hash`, `files`, inferred `dependencies`, and a ready-to-use
+`prompt`), `fresh` (up to date), `removed`, the complete dependency graph,
+`overview_hash`, and `overview_stale`. Dependency hints are heuristic: verify
+them against imports and manifests while writing. If `stale` is empty and
+`overview_stale` is false, tell the user the wiki is current and skip to step
+5. Removed modules or a missing overview still require step 4.
 
 Sanity-check the module split against the repo layout before generating.
 If it's clearly wrong, fix config globs and re-plan rather than writing

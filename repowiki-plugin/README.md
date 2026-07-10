@@ -16,9 +16,9 @@ Inside a session that would mean nested Claude processes burning tokens
 twice. The plugin instead uses two plumbing commands added for exactly
 this purpose:
 
-- `repowiki plan` → JSON of stale/removed modules, snapshot hashes,
-  overview status, and ready-made page prompts (deterministic: grouping,
-  hashing)
+- `repowiki plan` → JSON of stale/removed modules, package-aware boundaries,
+  dependency hints, snapshot hashes, overview status, and ready-made page
+  prompts (deterministic: discovery, grouping, hashing)
 - `repowiki commit-page` / `commit-overview` → store a page, recompute the
   module hash, rebuild manifest + viewer (deterministic: bookkeeping)
 

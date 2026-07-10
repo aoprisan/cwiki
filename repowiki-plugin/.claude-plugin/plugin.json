@@ -1,7 +1,7 @@
 {
   "name": "repowiki",
   "displayName": "repowiki — local Code Wiki",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Generate and maintain a private, local Code Wiki for the current repository: per-module pages, architecture overview, Mermaid diagrams, incremental updates, and a served viewer. Nothing leaves your machine.",
   "author": { "name": "Andrei" },
   "license": "MIT",
