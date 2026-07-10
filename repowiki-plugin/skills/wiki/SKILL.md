@@ -1,0 +1,105 @@
+---
+name: wiki
+description: Generate, update, or serve a local private Code Wiki for the current repository (per-module pages, architecture overview, Mermaid diagrams, incremental regeneration). Use this whenever the user asks to document the codebase, generate or update a wiki, create onboarding or architecture docs, "explain the repo in writing", refresh docs after a refactor, or mentions repowiki — even if they don't say the word "wiki". Also use when the user asks to serve or view the repo's documentation site.
+---
+
+# repowiki — generate & maintain the wiki
+
+This skill turns the current repository into a structured, navigable wiki:
+one page per module plus an architecture overview, all stored under
+`.repowiki/wiki/` and viewable via a local server. The helper script at
+`scripts/repowiki.py` (relative to this SKILL.md) handles everything
+deterministic — module grouping, content-hash staleness, state, manifest,
+HTML viewer. **You** (and your subagents) write the actual pages, because
+you already have Read/Glob/Grep in this session. Never shell out to
+`claude -p` from inside a session; that is what the standalone tool does,
+not the plugin.
+
+Resolve the script path once at the start (call it `$RW` below):
+`<directory of this SKILL.md>/scripts/repowiki.py`, run with `python3`.
+Run all commands from the repository root.
+
+## Workflow
+
+### 1. Initialize (first run only)
+
+If `.repowiki/config.json` does not exist:
+
+```bash
+python3 $RW init
+```
+
+Defaults are sane. For huge repos or unusual layouts, `exclude`/`include`
+globs and `max_module_files` in `.repowiki/config.json` control module
+granularity — adjust only if the plan in step 2 looks wrong (e.g. one
+giant module, or hundreds of tiny ones).
+
+### 2. Plan
+
+```bash
+python3 $RW plan          # add --full to force everything stale
+```
+
+This prints JSON: `stale` (modules needing pages, each with `module`,
+`page_id`, `files`, and a ready-to-use `prompt`) and `fresh` (up to date).
+If `stale` is empty and the user asked for an update, tell them the wiki
+is already current and skip to step 5.
+
+Sanity-check the module split against the repo layout before generating.
+If it's clearly wrong, fix config globs and re-plan rather than writing
+pages for a bad decomposition.
+
+### 3. Write module pages
+
+For each stale module, produce the page by following its `prompt` exactly
+(it specifies the required structure, the `<!--SUMMARY-->` block, and the
+Mermaid rules). Actually read the module's files first — pages must be
+grounded in real code, with repo-relative paths in backticks.
+
+- **Few modules (≤3):** write them yourself, sequentially.
+- **Many modules:** spawn parallel subagents (one per module, batched
+  sensibly). Give each subagent the module's `prompt` verbatim plus the
+  instruction to save its markdown to `/tmp/repowiki/<page_id>.md` and
+  output nothing else.
+
+Commit each finished page — this recomputes the module hash, updates
+state, and rebuilds the manifest and viewer:
+
+```bash
+python3 $RW commit-page --module "<module name>" --file /tmp/repowiki/<page_id>.md
+```
+
+`--module` must match the `module` field from the plan exactly
+(e.g. `services/billing`, or `(root)`).
+
+### 4. Write the overview
+
+After all module pages are committed:
+
+```bash
+python3 $RW overview-prompt > /tmp/repowiki/overview-prompt.txt
+```
+
+Follow that prompt (it embeds the fresh module summaries), save the page,
+then:
+
+```bash
+python3 $RW commit-overview --file /tmp/repowiki/overview.md
+```
+
+### 5. Hand off
+
+- Offer to serve the wiki: `python3 $RW serve --port 8151` (run in the
+  background) and give the user http://127.0.0.1:8151
+- Offer `python3 $RW hook` to auto-refresh staleness tracking after
+  commits (regeneration itself still happens through this skill or the
+  standalone tool).
+- `python3 $RW status` shows freshness per module at any time.
+
+## Quality bar for pages
+
+Pages are only useful if they're specific: named functions, types, routes,
+tables, and invariants — not generic prose. If a module's purpose is
+genuinely unclear from the code, say so on the page rather than invent a
+story. Every file mentioned must exist; the viewer links backticked paths
+to a source browser, so a wrong path is a broken link.

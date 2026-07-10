@@ -1,0 +1,38 @@
+---
+name: wiki-context
+description: Consult the repository's local Code Wiki before answering questions about this codebase. Use whenever the user asks how something works, where functionality lives, what the architecture is, how modules relate, or requests onboarding-style explanations — and a .repowiki/wiki/ directory exists in the repo. Checking for that directory is cheap; do it for any codebase-comprehension question before grepping the code cold.
+---
+
+# repowiki — answer from the wiki first
+
+If `.repowiki/wiki/manifest.json` exists, the repo has a generated Code
+Wiki: an `overview.md` architecture page plus one page per module, each
+with a summary, key components, dependency notes, and gotchas. Reading two
+wiki pages is far cheaper and faster than rediscovering module structure
+by grepping, so use the wiki as your map — then verify specifics in the
+actual code before asserting them.
+
+## Procedure
+
+1. Read `.repowiki/wiki/manifest.json`. Each page entry has `id`,
+   `module`, and a one-paragraph `summary` — often enough to pick the 1–3
+   relevant pages without opening them all.
+2. Read `.repowiki/wiki/overview.md` for architecture-level questions;
+   read `.repowiki/wiki/<page_id>.md` for module-level ones.
+3. Verify anything load-bearing against the source files the page cites
+   (repo-relative paths in backticks). The wiki may lag the code.
+4. Answer with concrete file paths, and note when the wiki and the code
+   disagree.
+
+## Staleness
+
+`.repowiki/state.json` records a content hash per module. If the user's
+question touches a module whose files have clearly changed since
+`generated_at`, or a check via the helper script shows it stale
+(`python3 <plugin>/skills/wiki/scripts/repowiki.py status`), rely on the
+code over the wiki and mention that the page is out of date — offer to
+refresh it with the `wiki` skill.
+
+Do not treat the wiki as authority for anything outside this repository
+(external APIs, library behavior, infra); it only knows the code it was
+generated from.

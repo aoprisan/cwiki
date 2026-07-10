@@ -6,9 +6,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 `repowiki` is a single-file, zero-dependency Python CLI (stdlib + Python 3.10+ only) that generates a
 private per-repo Code Wiki: one Markdown page per module, an architecture overview page, Mermaid
-diagrams, and a static viewer, all under `.repowiki/` of the *target* repo. There is no build system,
-no test suite, no dependency manifest, and no CI. `repowiki.py` is the entire product; `repowiki-plugin.zip`
-is a packaged Claude Code plugin that vendors a copy of the same script.
+diagrams, and a static viewer, all under `.repowiki/` of the *target* repo. There is no test suite, no
+dependency manifest, and no CI. `repowiki.py` is the entire product; `repowiki-plugin/` packages it as a
+Claude Code plugin.
 
 ## Running it
 
@@ -73,10 +73,12 @@ placeholders (`{name}`, `{filelist}`, `{example}`) has to hold in three places.
 
 ## The plugin
 
-`repowiki-plugin.zip` contains `repowiki-plugin/` with two skills:
+`repowiki-plugin/` holds the plugin source — a `plugin.json` and two skills:
 - `wiki` — drives `plan` → write pages → `commit-page` → `commit-overview`, spawning parallel subagents
   for many modules.
 - `wiki-context` — instructs an agent to consult an existing `.repowiki/wiki/` before grepping cold.
 
-`skills/wiki/scripts/repowiki.py` is a byte-for-byte copy of the top-level `repowiki.py`. Any change to
-the CLI must be mirrored there and the zip rebuilt, or the plugin ships stale behavior.
+It deliberately does **not** contain a copy of `repowiki.py`. `./build-plugin.sh` stages the source plus
+the canonical script into `dist/repowiki-plugin/` (where `skills/wiki/SKILL.md` expects it, at
+`scripts/repowiki.py`) and zips it. `dist/` is gitignored, so there is exactly one copy of the script in
+version control and it cannot drift from the plugin's. Run the build before `claude --plugin-dir`.
