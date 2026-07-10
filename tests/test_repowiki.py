@@ -41,6 +41,25 @@ Keep the test deterministic.
 """
 
 
+class FileDiscoveryTests(unittest.TestCase):
+    def test_exclude_globs_match_directories_at_any_depth(self):
+        self.assertTrue(repowiki.glob_match(
+            "node_modules/lodash/index.js", "node_modules/*"))
+        self.assertTrue(repowiki.glob_match(
+            "packages/app/node_modules/lodash/index.js", "node_modules/*"))
+        self.assertTrue(repowiki.glob_match(
+            "services/api/dist/bundle.js", "dist/*"))
+        self.assertTrue(repowiki.glob_match(
+            "packages/app/.claude/settings.json", ".claude/*"))
+        self.assertFalse(repowiki.glob_match("src/main.py", "dist/*"))
+        self.assertFalse(repowiki.glob_match(
+            "src/distributed/main.py", "dist/*"))
+
+    def test_basename_globs_still_match(self):
+        self.assertTrue(repowiki.glob_match("deep/dir/Cargo.lock", "*.lock"))
+        self.assertFalse(repowiki.glob_match("deep/dir/main.rs", "*.lock"))
+
+
 class ModuleGroupingTests(unittest.TestCase):
     def test_small_repo_keeps_top_level_packages_distinct(self):
         modules = repowiki.group_modules(
@@ -138,6 +157,38 @@ class WorkflowTests(unittest.TestCase):
             cfg["backend"] = "mock"
             repowiki.generate(root, cfg, full=False, quiet=True)
             self.assertTrue((root / ".repowiki/wiki/overview.md").exists())
+
+    def test_module_removal_regenerates_overview(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "app.py").write_text("print('ok')\n")
+            (root / "lib").mkdir()
+            (root / "lib/util.py").write_text("x = 1\n")
+            repowiki.cmd_init(root)
+            cfg = repowiki.load_config(root)
+            cfg["backend"] = "mock"
+            repowiki.generate(root, cfg, full=False, quiet=True)
+            state = repowiki.load_state(root)
+            self.assertIn("lib", state["modules"])
+            lib_page = root / ".repowiki/wiki" / (
+                state["modules"]["lib"]["page_id"] + ".md")
+            self.assertTrue(lib_page.exists())
+
+            (root / "lib/util.py").unlink()
+            (root / "lib").rmdir()
+            calls = []
+            real = repowiki.call_llm
+
+            def counting(prompt, cfg2, cwd):
+                calls.append(prompt)
+                return real(prompt, cfg2, cwd)
+
+            with mock.patch.object(repowiki, "call_llm", counting):
+                repowiki.generate(root, cfg, full=False, quiet=True)
+            self.assertEqual(len(calls), 1)
+            self.assertIn("(overview)", calls[0])
+            self.assertNotIn("lib", repowiki.load_state(root)["modules"])
+            self.assertFalse(lib_page.exists())
 
     def test_hook_is_confirmed_and_serialized(self):
         with tempfile.TemporaryDirectory() as td:
