@@ -264,26 +264,39 @@ Write a single Markdown wiki page with EXACTLY this shape:
 # {name}
 
 <!--SUMMARY-->One dense paragraph (3-5 sentences): what this module is, what
-it's responsible for, and how it relates to the rest of the repo.<!--/SUMMARY-->
+it's responsible for, the key infrastructure it touches, and how it relates
+to the rest of the repo.<!--/SUMMARY-->
 
-## Purpose & responsibilities
+## Architecture
+Lead with one ```mermaid``` block (flowchart or classDiagram) showing the
+module's internal structure and its place in the wider system, followed by
+at most 2-3 sentences of orientation. Keep node labels short; do not use
+parentheses or special characters inside node labels.
+## Key flows
+The 1-3 most important logic paths through this module (request handling,
+data transformation, lifecycle, core algorithm). For each: a ```mermaid```
+sequenceDiagram or flowchart of the steps, and/or a short verbatim code
+excerpt (5-15 lines, fenced with the language) of the core logic, prefixed
+by its repo-relative path in backticks, e.g. `{example}`. At most 2
+sentences of prose per flow.
 ## Key components
-For each important file/class/function: what it does and why it matters.
-Reference files by their repo-relative path in backticks, e.g. `{example}`.
-## How it connects
-Inbound/outbound dependencies on other parts of the repo (imports, calls,
-shared types, config). Name concrete symbols where possible.
-## Diagram
-One ```mermaid``` block (flowchart or classDiagram) of the module's internal
-structure or its place in the wider system. Keep node labels short; do not
-use parentheses or special characters inside node labels.
+A markdown table: File or Symbol | Role. One row per important file, class,
+or function, referenced by repo-relative path in backticks. After the table,
+one verbatim excerpt of the single most load-bearing function or type
+(signature plus the lines that matter).
+## Infrastructure & dependencies
+Entry points, config files, env vars, external services, storage, build/run
+commands, and inbound/outbound dependencies on other parts of the repo
+(imports, calls, shared types). Name concrete symbols and paths.
 ## Gotchas & invariants
 Non-obvious behavior, ordering constraints, error handling, TODO/FIXME debt.
 
-Rules: output ONLY the markdown page, no preamble. Be specific and concrete —
-named functions, types, routes, tables — not generic prose. Keep it under
-~700 words. Always reference files by repo-relative path in backticks so the
-wiki can link them.
+Rules: output ONLY the markdown page, no preamble. Show, don't tell: every
+section should center on a diagram, code excerpt, or table, with prose only
+to connect them. Copy excerpts verbatim from the actual files and prefix
+each with its repo-relative path in backticks so the wiki can link it. Be
+specific and concrete — named functions, types, routes, tables. Keep prose
+under ~400 words total; diagrams, code blocks, and tables do not count.
 """
 
 MODULE_PROMPT_CONTEXT = MODULE_PROMPT_AGENT.replace(
@@ -309,20 +322,29 @@ Write a single Markdown page with EXACTLY this shape:
 <!--SUMMARY-->One paragraph: what this system is and does.<!--/SUMMARY-->
 
 ## What this repository is
-Plain-language description of the system, its domain, and its users.
-## Architecture
-How the modules fit together: layers, data flow, entry points. Reference
-modules by name.
-## System diagram
-One ```mermaid``` flowchart showing the major modules and the direction of
-dependencies/data flow between them. Short labels, no parentheses in labels.
+2-4 sentences: the system, its domain, and its users.
+## System architecture
+One ```mermaid``` flowchart of the major modules and the direction of
+dependencies/data flow between them; use subgraphs to group layers (entry
+points, core logic, infrastructure). Short labels, no parentheses in labels.
+Follow with at most 4 sentences on how the layers fit together.
+## Primary flow
+One ```mermaid``` sequenceDiagram (or flowchart) tracing the single most
+important end-to-end path through the system — from entry point to output —
+naming the modules it crosses. At most 2 sentences of commentary.
 ## Module index
 A markdown table: Module | One-line description. One row per module, using
 the exact module names given above.
+## Infrastructure
+A compact list: entry points, configuration, storage/state, external
+services, and how the system is built and run. Include only what the module
+summaries support; omit items the summaries don't mention.
 ## Where to start reading
 For a new engineer: the 3-5 files or modules to read first, and in what order.
 
-Rules: output ONLY the markdown, no preamble. Under ~800 words.
+Rules: output ONLY the markdown, no preamble. Prefer diagrams and tables
+over prose; keep prose under ~300 words total (diagrams and tables do not
+count). Do not invent details the summaries don't support.
 """
 
 CHAT_PROMPT = """\

@@ -99,7 +99,10 @@ python3 $RW commit-overview --file /tmp/repowiki/overview.md
 ## Quality bar for pages
 
 Pages are only useful if they're specific: named functions, types, routes,
-tables, and invariants — not generic prose. If a module's purpose is
-genuinely unclear from the code, say so on the page rather than invent a
-story. Every file mentioned must exist; the viewer links backticked paths
-to a source browser, so a wrong path is a broken link.
+tables, and invariants — not generic prose. Show, don't tell: each section
+should center on a Mermaid diagram, a verbatim code excerpt (prefixed with
+its repo-relative path in backticks), or a table, with prose only to
+connect them. If a module's purpose is genuinely unclear from the code, say
+so on the page rather than invent a story. Every file mentioned must exist;
+the viewer links backticked paths to a source browser, so a wrong path is a
+broken link.
