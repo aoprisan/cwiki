@@ -38,18 +38,18 @@ repowiki init                 # writes .repowiki/config.json, gitignores it
 repowiki generate             # builds the wiki (incremental on reruns)
 repowiki serve                # http://127.0.0.1:8151
 repowiki export --zip         # one offline .html, zipped, ready to send
-repowiki hook                 # auto-regenerate in background after commits
+repowiki hook                 # confirm auto-generation after every commit
 repowiki chat "how does auth token refresh work?"
 ```
 
-The viewer renders Markdown + Mermaid client-side (marked/mermaid from
-cdnjs; the generated `.md` files are also perfectly readable in any editor
-or as an Obsidian vault). `/` focuses search. Any backticked path that
-matches a real repo file becomes a link into the source browser.
+The viewer renders sanitized Markdown + Mermaid client-side (marked, Mermaid,
+and DOMPurify from cdnjs; generated `.md` files remain readable in any editor
+or Obsidian). `/` focuses full-page search. Any backticked path that matches a
+tracked, included repo file becomes a link into the source browser.
 
 ## Sharing a wiki
 
-`repowiki export` inlines every page, the manifest, and both renderer
+`repowiki export` inlines every page, the manifest, and all browser
 libraries into a single self-contained `.html`. It opens from `file://` with
 no server and no network — hand it to someone on a plane. `--zip` wraps it
 for mail; `--out` picks the path.
@@ -61,8 +61,9 @@ verified against their published SRI hashes before they are inlined.
 
 ## How it works
 
-1. `git ls-files` → files are grouped into directory-based modules;
-   directories larger than `max_module_files` are split recursively.
+1. `git ls-files` → files are grouped into directory-based modules; top-level
+   packages remain distinct, and large/flat directories are split to respect
+   `max_module_files`.
 2. Each module gets a content hash (git blob hashes + working-tree diff).
    Only stale modules are regenerated — this is what makes it viable on a
    large monorepo, where a typical commit touches one or two modules.
@@ -97,6 +98,8 @@ verified against their published SRI hashes before they are inlined.
 - Raise `workers` to taste — module generations are independent. 8–12 is
   fine if your rate limits tolerate it.
 - `repowiki status` shows exactly what a run would regenerate, for free.
+- `repowiki hook` runs model-backed generation after every commit and can
+  consume quota; installation requires confirmation (`hook --yes` in scripts).
 - Mixed-stack repos (Scala + Ruby + TS) need no configuration; the agent
   reads whatever is there.
 - Pages are plain Markdown in `.repowiki/wiki/` — grep them, index them in

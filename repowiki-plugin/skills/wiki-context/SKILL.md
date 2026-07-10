@@ -19,19 +19,20 @@ actual code before asserting them.
    relevant pages without opening them all.
 2. Read `.repowiki/wiki/overview.md` for architecture-level questions;
    read `.repowiki/wiki/<page_id>.md` for module-level ones.
-3. Verify anything load-bearing against the source files the page cites
+3. Run `python3 "${CLAUDE_PLUGIN_ROOT}/skills/wiki/scripts/repowiki.py"
+   status` and check the relevant module's status.
+4. Verify anything load-bearing against the source files the page cites
    (repo-relative paths in backticks). The wiki may lag the code.
-4. Answer with concrete file paths, and note when the wiki and the code
+5. Answer with concrete file paths, and note when the wiki and the code
    disagree.
 
 ## Staleness
 
 `.repowiki/state.json` records a content hash per module. If the user's
-question touches a module whose files have clearly changed since
-`generated_at`, or a check via the helper script shows it stale
-(`python3 <plugin>/skills/wiki/scripts/repowiki.py status`), rely on the
-code over the wiki and mention that the page is out of date — offer to
-refresh it with the `wiki` skill.
+question touches a module reported stale by the helper, rely on the code over
+the wiki and mention that the page is out of date — offer to refresh it with
+the `wiki` skill. A missing module may mean the repository layout changed;
+refresh the wiki before relying on its old page.
 
 Do not treat the wiki as authority for anything outside this repository
 (external APIs, library behavior, infra); it only knows the code it was
