@@ -200,6 +200,92 @@ class WorkflowTests(unittest.TestCase):
             self.assertIn("mkdir \"$lock\"", hook)
 
 
+class EstimateTests(unittest.TestCase):
+    def test_approx_tokens_rounds_up(self):
+        self.assertEqual(repowiki.approx_tokens(0), 0)
+        self.assertEqual(repowiki.approx_tokens(1), 1)
+        self.assertEqual(repowiki.approx_tokens(4), 1)
+        self.assertEqual(repowiki.approx_tokens(5), 2)
+
+    def test_agentic_estimate_charges_source_bytes(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "app.py").write_text("print('ok')\n" * 500)
+            repowiki.cmd_init(root)
+            cfg = repowiki.load_config(root)
+            module = repowiki.current_modules(root, cfg)[0]
+            agentic = repowiki.estimate_module_tokens(
+                root, module, cfg, agentic=True)
+            prompt_only = repowiki.approx_tokens(len(
+                repowiki.build_module_prompt(
+                    root, module, dict(cfg, backend="claude")).encode()))
+            source = repowiki.approx_tokens(
+                repowiki.module_source_bytes(root, module))
+            self.assertGreaterEqual(agentic["input"], source)
+            self.assertGreater(agentic["input"], prompt_only)
+            self.assertEqual(agentic["output"], repowiki.PAGE_OUTPUT_TOKENS)
+
+    def test_estimate_json_totals_add_up(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "app.py").write_text("print('ok')\n")
+            repowiki.cmd_init(root)
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                repowiki.estimate_cmd(root, repowiki.load_config(root),
+                                      full=False, as_json=True)
+            est = json.loads(output.getvalue())
+            self.assertTrue(est["stale"])
+            self.assertIsNotNone(est["overview"])
+            self.assertEqual(
+                est["estimated_input_tokens"],
+                sum(e["input"] for e in est["stale"]) + est["overview"]["input"])
+            self.assertEqual(
+                est["estimated_total_tokens"],
+                est["estimated_input_tokens"] + est["estimated_output_tokens"])
+            self.assertGreater(est["estimated_total_tokens"], 0)
+
+    def test_estimate_is_zero_when_wiki_is_fresh(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "app.py").write_text("print('ok')\n")
+            repowiki.cmd_init(root)
+            cfg = repowiki.load_config(root)
+            module = repowiki.current_modules(root, cfg)[0]
+            wiki = root / ".repowiki/wiki"
+            wiki.mkdir(parents=True)
+            (wiki / f"{module.page_id}.md").write_text(
+                valid_module_page(module.name, "app.py"))
+            (wiki / "overview.md").write_text("# overview\n")
+            repowiki.save_state(root, {"modules": {module.name: {
+                "page_id": module.page_id,
+                "hash": repowiki.git_hash_of(root, module.files),
+            }}})
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                repowiki.estimate_cmd(root, cfg, full=False, as_json=True)
+            est = json.loads(output.getvalue())
+            self.assertEqual(est["stale"], [])
+            self.assertIsNone(est["overview"])
+            self.assertEqual(est["estimated_total_tokens"], 0)
+
+    def test_plan_carries_token_estimates(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "app.py").write_text("print('ok')\n")
+            repowiki.cmd_init(root)
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                repowiki.plan_cmd(root, repowiki.load_config(root), False)
+            plan = json.loads(output.getvalue())
+            per_module = plan["stale"][0]["estimated_tokens"]
+            self.assertGreater(per_module["input"], 0)
+            self.assertEqual(per_module["output"], repowiki.PAGE_OUTPUT_TOKENS)
+            self.assertGreaterEqual(
+                plan["estimated_total_tokens"],
+                per_module["input"] + per_module["output"])
+
+
 class PromptTests(unittest.TestCase):
     """The prompt constants are the product surface; these tests guard the
     couplings that editing them can silently break (see CLAUDE.md)."""

@@ -17,6 +17,7 @@ python3 repowiki.py init                        # writes .repowiki/config.json
 python3 repowiki.py generate --backend mock     # exercise the full pipeline with no LLM calls
 python3 repowiki.py generate                    # real run (needs `claude` on PATH)
 python3 repowiki.py status                      # which modules are stale (free, no LLM)
+python3 repowiki.py estimate                    # token cost of the next run (free, no LLM)
 python3 repowiki.py serve --port 8151
 python3 repowiki.py export --zip                # standalone offline wiki, zipped
 python3 repowiki.py chat "how does X work?"

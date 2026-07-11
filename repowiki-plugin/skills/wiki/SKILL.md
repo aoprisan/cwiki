@@ -46,14 +46,24 @@ python3 "$RW" plan          # add --full to force everything stale
 ```
 
 This prints JSON: `stale` (modules needing pages, each with `module`,
-`page_id`, `hash`, `files`, and a ready-to-use `prompt`), `fresh` (up to
-date), `removed`, `overview_hash`, and `overview_stale`. If `stale` is empty and
+`page_id`, `hash`, `files`, `estimated_tokens`, and a ready-to-use
+`prompt`), `fresh` (up to date), `removed`, `overview_hash`,
+`overview_stale`, and `estimated_total_tokens`. If `stale` is empty and
 `overview_stale` is false, tell the user the wiki is current and skip to
 step 5. Removed modules or a missing overview still require step 4.
 
 Sanity-check the module split against the repo layout before generating.
 If it's clearly wrong, fix config globs and re-plan rather than writing
 pages for a bad decomposition.
+
+**Before writing any pages**, tell the user the estimated cost of this run:
+`estimated_total_tokens` from the plan (a free heuristic — roughly 4 bytes
+per token over the prompts plus the source files the page agents will read,
+plus bounded page output; actual usage varies with agent exploration). If
+the estimate is large (say above ~300k tokens), ask whether to proceed,
+narrow the `include` globs, or generate only a subset of modules first.
+`python3 "$RW" estimate` prints the same numbers on demand without the
+prompts.
 
 ### 3. Write module pages
 
