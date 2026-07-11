@@ -63,13 +63,15 @@ Mermaid rules). Actually read the module's files first — pages must be
 grounded in real code, with repo-relative paths in backticks.
 
 - **Few modules (≤3):** write them yourself, sequentially.
-- **Many modules:** spawn parallel subagents (one per module, batched
-  sensibly). Give each subagent the module's `prompt` verbatim plus the
-  instruction to save its markdown to `.repowiki/tmp/<page_id>.md` and
-  output nothing else.
+- **Many modules:** spawn parallel subagents, one per module, in batches of
+  roughly 4–6. Give each subagent the module's `prompt` verbatim plus the
+  instruction to save its markdown to `$WORK/<page_id>.md` and output
+  nothing else. Before committing a subagent's page, check the file exists
+  and is non-empty.
 
-Commit each finished page — this recomputes the module hash, updates
-state, and rebuilds the manifest and viewer:
+Commit each page as soon as it is finished — don't wait for the whole
+batch. A commit recomputes the module hash, updates state, and rebuilds
+the manifest and viewer:
 
 ```bash
 python3 "$RW" commit-page --module "<module name>" \
@@ -77,10 +79,21 @@ python3 "$RW" commit-page --module "<module name>" \
 ```
 
 `--module` must match the `module` field from the plan exactly
-(e.g. `services/billing`, or `(root)`). If commit reports that source changed,
-discard that page, re-plan, and regenerate it from the new prompt. A commit
-also validates the required headings, summary, diagrams, and file citations;
-fix rejected output rather than bypassing validation.
+(e.g. `services/billing`, or `(root)`). Two ways a commit fails, both
+recoverable — never bypass them:
+
+- **"changed after planning"** — the source moved under you. Discard that
+  page, re-plan, and regenerate it from the new prompt (and new hash).
+- **"invalid page"** — structural validation rejected the output. Fix the
+  page and re-commit:
+
+| Rejection says | Fix |
+|---|---|
+| missing a substantive SUMMARY block | add `<!--SUMMARY-->…<!--/SUMMARY-->` (3–5 real sentences) right under the H1 |
+| missing headings | every `##` heading named in the prompt must appear verbatim |
+| must contain a Mermaid diagram | add at least one ` ```mermaid ` block |
+| must cite at least one module file | backtick a real path from the module's `files` list |
+| cites unknown repository paths | a backticked string that looks like a path must exactly match a repo file — fix the typo or remove the backticks |
 
 ### 4. Write the overview
 
@@ -100,8 +113,12 @@ python3 "$RW" commit-overview --expected-hash "<overview_hash from plan>" \
 
 ### 5. Hand off
 
+- Clean up the work directory: `rm -rf "$WORK"`.
 - Offer to serve the wiki: `python3 "$RW" serve --port 8151` (run in the
   background) and give the user http://127.0.0.1:8151
+- If the user wants to share the wiki or read it offline:
+  `python3 "$RW" export --zip` writes a standalone single-file wiki under
+  `.repowiki/` that renders from `file://` with no server.
 - Explain that the post-commit hook runs model-backed generation after every
   commit and may consume quota. Install it only after explicit confirmation,
   using `python3 "$RW" hook --yes`.
@@ -116,4 +133,7 @@ its repo-relative path in backticks), or a table, with prose only to
 connect them. If a module's purpose is genuinely unclear from the code, say
 so on the page rather than invent a story. Every file mentioned must exist;
 the viewer links backticked paths to a source browser, so a wrong path is a
-broken link.
+broken link (and validation rejects it). The viewer also cross-links exact
+module names that appear as plain text in lists and table cells — spell
+related modules exactly as the plan names them, without backticks, and the
+pages knit themselves together.

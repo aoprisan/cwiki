@@ -200,6 +200,41 @@ class WorkflowTests(unittest.TestCase):
             self.assertIn("mkdir \"$lock\"", hook)
 
 
+class PromptTests(unittest.TestCase):
+    """The prompt constants are the product surface; these tests guard the
+    couplings that editing them can silently break (see CLAUDE.md)."""
+
+    def test_context_prompt_derivation_still_applies(self):
+        # MODULE_PROMPT_CONTEXT is derived from MODULE_PROMPT_AGENT by a
+        # literal .replace(); if the target sentence is reworded the replace
+        # becomes a no-op and the context backend tells the model to use
+        # tools it doesn't have.
+        self.assertNotIn("Read/Glob/Grep", repowiki.MODULE_PROMPT_CONTEXT)
+        self.assertIn("inlined below", repowiki.MODULE_PROMPT_CONTEXT)
+        self.assertIn("{contents}", repowiki.MODULE_PROMPT_CONTEXT)
+
+    def test_prompts_format_cleanly(self):
+        # A stray literal brace anywhere in the templates breaks .format()
+        # at generation time; plan_cmd also formats MODULE_PROMPT_AGENT.
+        page = repowiki.MODULE_PROMPT_AGENT.format(
+            name="mod", filelist="- a.py", example="a.py")
+        self.assertIn("MODULE: mod", page)
+        repowiki.MODULE_PROMPT_CONTEXT.format(
+            name="mod", filelist="- a.py", example="a.py", contents="x")
+        repowiki.OVERVIEW_PROMPT.format(repo="r", summaries="- **m**: s")
+        repowiki.CHAT_PROMPT.format(repo="r", question="q", pages="p")
+
+    def test_prompts_demand_what_validation_rejects(self):
+        for heading in repowiki.MODULE_HEADINGS:
+            self.assertIn(heading, repowiki.MODULE_PROMPT_AGENT)
+        for heading in repowiki.OVERVIEW_HEADINGS:
+            self.assertIn(heading, repowiki.OVERVIEW_PROMPT)
+        for prompt in (repowiki.MODULE_PROMPT_AGENT, repowiki.OVERVIEW_PROMPT):
+            self.assertIn("<!--SUMMARY-->", prompt)
+            self.assertIn("<!--/SUMMARY-->", prompt)
+            self.assertIn("```mermaid```", prompt)
+
+
 class ViewerSecurityTests(unittest.TestCase):
     def test_source_target_is_manifest_limited_and_contained(self):
         with tempfile.TemporaryDirectory() as td:

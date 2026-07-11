@@ -19,11 +19,15 @@ actual code before asserting them.
    relevant pages without opening them all.
 2. Read `.repowiki/wiki/overview.md` for architecture-level questions;
    read `.repowiki/wiki/<page_id>.md` for module-level ones.
-3. Run `python3 "${CLAUDE_PLUGIN_ROOT}/skills/wiki/scripts/repowiki.py"
+3. If the summaries don't identify a page — the question names a specific
+   symbol, route, or table — Grep `.repowiki/wiki/*.md` for it. Pages name
+   key functions and types, so a wiki grep is a handful of files instead of
+   the whole repo, and the hit tells you which module owns the concept.
+4. Run `python3 "${CLAUDE_PLUGIN_ROOT}/skills/wiki/scripts/repowiki.py"
    status` and check the relevant module's status.
-4. Verify anything load-bearing against the source files the page cites
+5. Verify anything load-bearing against the source files the page cites
    (repo-relative paths in backticks). The wiki may lag the code.
-5. Answer with concrete file paths, and note when the wiki and the code
+6. Answer with concrete file paths, and note when the wiki and the code
    disagree.
 
 ## Staleness
