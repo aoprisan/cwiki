@@ -35,6 +35,7 @@ cp repowiki.py ~/bin/repowiki && chmod +x ~/bin/repowiki   # or alias it
 
 cd ~/work/your-repo
 repowiki init                 # writes .repowiki/config.json, gitignores it
+repowiki estimate             # token price tag for the next run (free)
 repowiki generate             # builds the wiki (incremental on reruns)
 repowiki serve                # http://127.0.0.1:8151
 repowiki export --zip         # one offline .html, zipped, ready to send
@@ -98,6 +99,9 @@ verified against their published SRI hashes before they are inlined.
 - Raise `workers` to taste — module generations are independent. 8–12 is
   fine if your rate limits tolerate it.
 - `repowiki status` shows exactly what a run would regenerate, for free.
+- `repowiki estimate` prices that run in tokens before you spend them —
+  an order-of-magnitude heuristic from file sizes and prompt templates,
+  with no LLM calls. `--json` for scripts, `--full` for a full rebuild.
 - `repowiki hook` runs model-backed generation after every commit and can
   consume quota; installation requires confirmation (`hook --yes` in scripts).
 - Mixed-stack repos (Scala + Ruby + TS) need no configuration; the agent

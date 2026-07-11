@@ -621,6 +621,94 @@ def status(root: Path, cfg: dict) -> None:
         print(f"  [REMOVED] {name}")
 
 # --------------------------------------------------------------------------
+# Token-cost estimation (free — no LLM calls)
+#
+# A heuristic order-of-magnitude price tag for the next run, computable from
+# file sizes and the prompt templates alone: ~4 bytes of code/prose per
+# token, a bounded page as output. Agentic runs (backend `claude`, plugin
+# mode) read module sources themselves, so their input estimate charges the
+# full text-like source bytes on top of the prompt; context backends are
+# charged the prompt actually built, already capped by max_context_bytes.
+# --------------------------------------------------------------------------
+
+BYTES_PER_TOKEN = 4
+PAGE_OUTPUT_TOKENS = 1500       # ~400 words of prose + diagrams/tables/code
+OVERVIEW_OUTPUT_TOKENS = 1200
+FALLBACK_SUMMARY_BYTES = 350    # for overview inputs not yet generated
+
+def approx_tokens(nbytes: int) -> int:
+    return -(-nbytes // BYTES_PER_TOKEN)
+
+def module_source_bytes(root: Path, mod: Module) -> int:
+    total = 0
+    for f in mod.files:
+        if not looks_texty(f):
+            continue
+        try:
+            total += (root / f).stat().st_size
+        except OSError:
+            pass
+    return total
+
+def estimate_module_tokens(root: Path, mod: Module, cfg: dict,
+                           agentic: bool | None = None) -> dict:
+    if agentic is None:
+        agentic = cfg["backend"] == "claude"
+    prompt_cfg = dict(cfg, backend="claude") if agentic else cfg
+    nbytes = len(build_module_prompt(root, mod, prompt_cfg).encode())
+    if agentic:
+        nbytes += module_source_bytes(root, mod)
+    return {"input": approx_tokens(nbytes), "output": PAGE_OUTPUT_TOKENS}
+
+def estimate_overview_tokens(state: dict, modules: list[Module]) -> dict:
+    nbytes = len(OVERVIEW_PROMPT.encode())
+    for mod in modules:
+        summary = state["modules"].get(mod.name, {}).get("summary", "")
+        nbytes += len(summary.encode()) or FALLBACK_SUMMARY_BYTES
+    return {"input": approx_tokens(nbytes), "output": OVERVIEW_OUTPUT_TOKENS}
+
+def estimate_cmd(root: Path, cfg: dict, full: bool, as_json: bool) -> None:
+    state = load_state(root)
+    wiki = root / WIKI_DIR / "wiki"
+    modules = current_modules(root, cfg)
+    removed = removed_modules(state, modules)
+    stale = []
+    for mod in modules:
+        h = git_hash_of(root, mod.files)
+        prev = state["modules"].get(mod.name, {})
+        if full or prev.get("hash") != h \
+                or not (wiki / f"{mod.page_id}.md").exists():
+            est = estimate_module_tokens(root, mod, cfg)
+            stale.append({"module": mod.name, "files": len(mod.files), **est})
+    overview_stale = bool(stale or removed
+                          or not (wiki / "overview.md").exists())
+    overview = estimate_overview_tokens(state, modules) if overview_stale else None
+    total_in = sum(e["input"] for e in stale) + (overview["input"] if overview else 0)
+    total_out = sum(e["output"] for e in stale) + (overview["output"] if overview else 0)
+    if as_json:
+        print(json.dumps({
+            "backend": cfg["backend"], "stale": stale, "overview": overview,
+            "estimated_input_tokens": total_in,
+            "estimated_output_tokens": total_out,
+            "estimated_total_tokens": total_in + total_out,
+        }, indent=1))
+        return
+    if not stale and not overview_stale:
+        print("wiki is up to date — a run would make no LLM calls (0 tokens)")
+        return
+    for e in stale:
+        print(f"  {e['module']}  ({e['files']} files)  "
+              f"~{e['input']:,} in + ~{e['output']:,} out")
+    if overview:
+        print(f"  (overview)  ~{overview['input']:,} in + "
+              f"~{overview['output']:,} out")
+    print(f"~{total_in + total_out:,} tokens total "
+          f"(~{total_in:,} input + ~{total_out:,} output), "
+          f"backend={cfg['backend']}")
+    print("heuristic (~4 bytes/token); excludes system-prompt and tool "
+          "overhead of agentic runs — treat as an order of magnitude")
+
+# --------------------------------------------------------------------------
 # Plumbing for in-session agents (Claude Code plugin mode)
 #
 # `plan` emits the stale modules plus ready-to-use page prompts as JSON;
@@ -669,6 +757,10 @@ def plan_cmd(root: Path, cfg: dict, full: bool) -> None:
             out["stale"].append({
                 "module": mod.name, "page_id": mod.page_id,
                 "files": mod.files, "hash": h,
+                # plugin-mode agents read the sources themselves, like the
+                # `claude` backend, whatever the config says
+                "estimated_tokens": estimate_module_tokens(
+                    root, mod, cfg, agentic=True),
                 "prompt": MODULE_PROMPT_AGENT.format(
                     name=mod.name, filelist=filelist,
                     example=mod.files[0] if mod.files else "src/main.rs"),
@@ -677,6 +769,12 @@ def plan_cmd(root: Path, cfg: dict, full: bool) -> None:
             out["fresh"].append(mod.name)
     out["overview_stale"] = bool(
         out["stale"] or removed or not (wiki / "overview.md").exists())
+    total = sum(e["estimated_tokens"]["input"] + e["estimated_tokens"]["output"]
+                for e in out["stale"])
+    if out["overview_stale"]:
+        ov = estimate_overview_tokens(state, modules)
+        total += ov["input"] + ov["output"]
+    out["estimated_total_tokens"] = total
     print(json.dumps(out, indent=1))
 
 def read_page_input(args) -> str:
@@ -1275,6 +1373,11 @@ def main() -> None:
     g.add_argument("--quiet", action="store_true")
     g.add_argument("--backend", help="override config backend")
     sub.add_parser("status")
+    est = sub.add_parser("estimate",
+                         help="estimate token cost of the next run (free, no LLM calls)")
+    est.add_argument("--full", action="store_true",
+                     help="estimate a full regeneration")
+    est.add_argument("--json", action="store_true", dest="as_json")
     p = sub.add_parser("plan", help="emit stale modules + page prompts as JSON")
     p.add_argument("--full", action="store_true")
     cp = sub.add_parser("commit-page", help="store a module page (stdin or --file)")
@@ -1314,6 +1417,8 @@ def main() -> None:
         generate(root, cfg, full=args.full, quiet=args.quiet)
     elif args.cmd == "status":
         status(root, cfg)
+    elif args.cmd == "estimate":
+        estimate_cmd(root, cfg, full=args.full, as_json=args.as_json)
     elif args.cmd == "plan":
         plan_cmd(root, cfg, full=args.full)
     elif args.cmd == "commit-page":
