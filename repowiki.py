@@ -318,8 +318,10 @@ to the rest of the repo.<!--/SUMMARY-->
 ## Architecture
 Lead with one ```mermaid``` block (flowchart or classDiagram) showing the
 module's internal structure and its place in the wider system, followed by
-at most 2-3 sentences of orientation. Keep node labels short; do not use
-parentheses or special characters inside node labels.
+at most 2-3 sentences of orientation. Cap the diagram at ~12 nodes — show
+the load-bearing pieces, not every file. Keep node labels short and use
+only letters, digits, spaces, dots, and dashes inside them; parentheses,
+brackets, or other punctuation in labels break rendering.
 ## Key flows
 The 1-3 most important logic paths through this module (request handling,
 data transformation, lifecycle, core algorithm). For each: a ```mermaid```
@@ -335,16 +337,25 @@ one verbatim excerpt of the single most load-bearing function or type
 ## Infrastructure & dependencies
 Entry points, config files, env vars, external services, storage, build/run
 commands, and inbound/outbound dependencies on other parts of the repo
-(imports, calls, shared types). Name concrete symbols and paths.
+(imports, calls, shared types). Name concrete symbols and paths. If other
+parts of the repo depend on this module or vice versa, end the section with
+a "Related modules" bullet list — one exact module directory path per
+bullet, plain text without backticks, so the wiki can cross-link the pages.
+Omit the list when the module stands alone.
 ## Gotchas & invariants
-Non-obvious behavior, ordering constraints, error handling, TODO/FIXME debt.
+Non-obvious behavior, ordering constraints, hidden coupling with other
+modules, concurrency hazards, error handling, TODO/FIXME debt. Skip
+anything a reader would guess from a quick skim of the code.
 
 Rules: output ONLY the markdown page, no preamble. Show, don't tell: every
 section should center on a diagram, code excerpt, or table, with prose only
 to connect them. Copy excerpts verbatim from the actual files and prefix
-each with its repo-relative path in backticks so the wiki can link it. Be
-specific and concrete — named functions, types, routes, tables. Keep prose
-under ~400 words total; diagrams, code blocks, and tables do not count.
+each with its repo-relative path in backticks so the wiki can link it.
+Backtick only real repo-relative paths, spelled exactly as they appear in
+the repository — the page is validated against the file list and rejected
+if it cites a path that does not exist. Be specific and concrete — named
+functions, types, routes, tables. Keep prose under ~400 words total;
+diagrams, code blocks, and tables do not count.
 """
 
 MODULE_PROMPT_CONTEXT = MODULE_PROMPT_AGENT.replace(
@@ -374,7 +385,8 @@ Write a single Markdown page with EXACTLY this shape:
 ## System architecture
 One ```mermaid``` flowchart of the major modules and the direction of
 dependencies/data flow between them; use subgraphs to group layers (entry
-points, core logic, infrastructure). Short labels, no parentheses in labels.
+points, core logic, infrastructure). Cap it at ~15 nodes; short labels, no
+parentheses or brackets in labels — punctuation in labels breaks rendering.
 Follow with at most 4 sentences on how the layers fit together.
 ## Primary flow
 One ```mermaid``` sequenceDiagram (or flowchart) tracing the single most
@@ -392,14 +404,19 @@ For a new engineer: the 3-5 files or modules to read first, and in what order.
 
 Rules: output ONLY the markdown, no preamble. Prefer diagrams and tables
 over prose; keep prose under ~300 words total (diagrams and tables do not
-count). Do not invent details the summaries don't support.
+count). Do not invent details the summaries don't support. Spell every
+module name exactly as given above — do not rename, merge, or invent
+modules; the wiki links index rows to module pages by exact name.
 """
 
 CHAT_PROMPT = """\
 You are the Q&A agent for the internal code wiki of repository "{repo}".
-Answer the question using the wiki pages below as your primary source. When
-you reference code, cite repo-relative file paths in backticks. If the wiki
-doesn't contain the answer, say what is missing rather than guessing.
+Answer the question using the wiki pages below as your primary source. Lead
+with the direct answer, then the supporting detail. When you reference
+code, cite repo-relative file paths in backticks, and name the wiki page(s)
+the answer came from. If the wiki doesn't contain the answer, say exactly
+what is missing rather than guessing; the wiki may also lag the code, so
+flag anything that looks out of date.
 
 QUESTION: {question}
 
