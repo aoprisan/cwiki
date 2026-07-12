@@ -1084,6 +1084,7 @@ th{background:var(--code);color:var(--amber)}
 <main id="content"><div class="empty">loading…</div></main>
 <script>
 mermaid.initialize({startOnLoad:false, securityLevel:"strict", theme:"dark",
+  htmlLabels:false, flowchart:{htmlLabels:false}, class:{htmlLabels:false},
   themeVariables:{background:"#1b1e24", primaryColor:"#22262e",
     primaryTextColor:"#d6d3cb", primaryBorderColor:"#2a2e36",
     lineColor:"#8b8f98", secondaryColor:"#22262e", tertiaryColor:"#1b1e24"}});
