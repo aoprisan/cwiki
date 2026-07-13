@@ -6,7 +6,8 @@ description: Generate, update, or serve a local private Code Wiki for the curren
 # repowiki — generate & maintain the wiki
 
 This skill turns the current repository into a structured, navigable wiki:
-one page per module plus an architecture overview, all stored under
+one page per module (each with a `## Business logic` section) plus an
+architecture overview and a repo-wide business-logic page, all stored under
 `.repowiki/wiki/` and viewable via a local server. The helper script at
 `scripts/repowiki.py` (relative to this SKILL.md) handles everything
 deterministic — module grouping, content-hash staleness, state, manifest,
@@ -48,9 +49,10 @@ python3 "$RW" plan          # add --full to force everything stale
 This prints JSON: `stale` (modules needing pages, each with `module`,
 `page_id`, `hash`, `files`, `estimated_tokens`, and a ready-to-use
 `prompt`), `fresh` (up to date), `removed`, `overview_hash`,
-`overview_stale`, and `estimated_total_tokens`. If `stale` is empty and
-`overview_stale` is false, tell the user the wiki is current and skip to
-step 5. Removed modules or a missing overview still require step 4.
+`overview_stale`, `business_stale`, and `estimated_total_tokens`. If `stale`
+is empty and both `overview_stale` and `business_stale` are false, tell the
+user the wiki is current and skip to step 6. Removed modules or a missing
+overview/business page still require steps 4–5.
 
 Sanity-check the module split against the repo layout before generating.
 If it's clearly wrong, fix config globs and re-plan rather than writing
@@ -100,6 +102,7 @@ recoverable — never bypass them:
 | Rejection says | Fix |
 |---|---|
 | missing a substantive SUMMARY block | add `<!--SUMMARY-->…<!--/SUMMARY-->` (3–5 real sentences) right under the H1 |
+| missing a substantive BUSINESS block | add `<!--BUSINESS-->…<!--/BUSINESS-->` (2–4 real sentences) inside the `## Business logic` section |
 | missing headings | every `##` heading named in the prompt must appear verbatim |
 | must contain a Mermaid diagram | add at least one ` ```mermaid ` block |
 | must cite at least one module file | backtick a real path from the module's `files` list |
@@ -121,7 +124,26 @@ python3 "$RW" commit-overview --expected-hash "<overview_hash from plan>" \
   --file "$WORK/overview.md"
 ```
 
-### 5. Hand off
+### 5. Write the business-logic page
+
+Whenever `business_stale` is true in the plan (or after all module pages are
+committed), generate the repo-wide business-logic page. It synthesizes the
+`<!--BUSINESS-->` blocks from every module page — so it must run after those
+pages are committed and fresh:
+
+```bash
+python3 "$RW" business-prompt > "$WORK/business-prompt.txt"
+```
+
+Follow that prompt (it embeds the fresh per-module business summaries), save
+the page, then:
+
+```bash
+python3 "$RW" commit-business --expected-hash "<overview_hash from plan>" \
+  --file "$WORK/business.md"
+```
+
+### 6. Hand off
 
 - Clean up the work directory: `rm -rf "$WORK"`.
 - Offer to serve the wiki: `python3 "$RW" serve --port 8151` (run in the
