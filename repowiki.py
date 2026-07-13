@@ -262,6 +262,16 @@ def run_api(prompt: str, cfg: dict) -> str:
 def run_mock(prompt: str, cfg: dict) -> str:
     m = re.search(r"MODULE: (.+)", prompt)
     name = m.group(1) if m else "repository"
+    if name.endswith(" (business)"):
+        repo = name.removesuffix(" (business)")
+        return (f"# {repo} — business logic\n\n<!--SUMMARY-->Mock business "
+                f"overview for {repo}, generated for deterministic pipeline "
+                f"testing.<!--/SUMMARY-->\n\n## What the business does\n\n"
+                f"Mock domain.\n\n## Domain model\n\n```mermaid\nflowchart LR\n"
+                f"  A[Entity] --> B[Rule]\n```\n\n## Core business rules\n\n"
+                f"- Mock rule\n\n## Key business workflows\n\n1. Mock workflow\n\n"
+                f"## Where the rules live\n\n| Business rule or policy | Module |\n"
+                f"|---|---|\n| Mock rule | mock |\n")
     if name.endswith(" (overview)"):
         repo = name.removesuffix(" (overview)")
         return (f"# {repo}\n\n<!--SUMMARY-->Mock repository overview for "
@@ -280,7 +290,10 @@ def run_mock(prompt: str, cfg: dict) -> str:
             f"flowchart LR\n  A[Module] --> B[Output]\n```\n\n## Key flows\n\n"
             f"`{path}`\n\n```text\nmock flow\n```\n\n## Key components\n\n"
             f"| File or Symbol | Role |\n|---|---|\n| `{path}` | Mock input |\n\n"
-            f"`{path}`\n\n```text\nmock component\n```\n\n"
+            f"`{path}`\n\n```text\nmock component\n```\n\n## Business logic\n\n"
+            f"<!--BUSINESS-->Mock business rules for {name}: domain intent "
+            f"emitted for deterministic pipeline testing.<!--/BUSINESS-->\n\n"
+            f"- Mock domain rule in `{path}`\n\n"
             f"## Infrastructure & dependencies\n\nNone in mock mode.\n\n"
             f"## Gotchas & invariants\n\nMock output only.\n")
 
@@ -334,6 +347,17 @@ A markdown table: File or Symbol | Role. One row per important file, class,
 or function, referenced by repo-relative path in backticks. After the table,
 one verbatim excerpt of the single most load-bearing function or type
 (signature plus the lines that matter).
+## Business logic
+The domain intent behind the code — what business capability this module
+provides and the concrete rules, policies, validations, and invariants it
+enforces, distinct from the mechanics above. Begin with:
+<!--BUSINESS-->One dense paragraph (2-4 sentences): the business capability
+this module provides and the key domain rules it enforces.<!--/BUSINESS-->
+Then a short bullet list of the specific rules/policies, each naming the file
+or symbol that implements it in backticks (e.g. a rate limit, a pricing rule,
+an eligibility check, an ordering guarantee). Ground every claim in real code;
+if the module is pure plumbing with no domain rules, say so plainly rather
+than invent business logic.
 ## Infrastructure & dependencies
 Entry points, config files, env vars, external services, storage, build/run
 commands, and inbound/outbound dependencies on other parts of the repo
@@ -409,6 +433,51 @@ module name exactly as given above — do not rename, merge, or invent
 modules; the wiki links index rows to module pages by exact name.
 """
 
+BUSINESS_PROMPT = """\
+You are writing the business-logic page of an internal code wiki for the
+repository "{repo}". Below are the per-module business-logic summaries — the
+domain rules and intent each module encodes. Synthesize them into the domain
+rules the whole system enforces. Work only from the summaries; do not invent
+rules they don't support.
+
+MODULE: {repo} (business)
+
+MODULE BUSINESS SUMMARIES:
+{summaries}
+
+Write a single Markdown page with EXACTLY this shape:
+
+# {repo} — business logic
+
+<!--SUMMARY-->One paragraph: the business this system serves and the core
+domain rules it enforces.<!--/SUMMARY-->
+
+## What the business does
+2-4 sentences: the domain, the users, and the value the system delivers.
+## Domain model
+One ```mermaid``` diagram (flowchart or classDiagram) of the core domain
+entities and how they relate. Cap it at ~15 nodes; short labels, no
+parentheses or brackets in labels — punctuation in labels breaks rendering.
+Follow with at most 4 sentences on what the entities mean to the business.
+## Core business rules
+The load-bearing rules, policies, constraints, and invariants the system
+enforces. Prefer a list; state each rule concretely and tie it to the module
+that owns it by exact module name.
+## Key business workflows
+The 1-3 most important end-to-end domain workflows the business accomplishes,
+naming the modules each one crosses. Use a ```mermaid``` sequenceDiagram or
+flowchart where it clarifies the flow.
+## Where the rules live
+A markdown table: Business rule or policy | Module. Map each major rule to the
+exact module name that implements it.
+
+Rules: output ONLY the markdown, no preamble. Prefer tables and diagrams over
+prose; keep prose under ~300 words total (diagrams and tables do not count).
+Do not invent rules the summaries don't support. Spell every module name
+exactly as given above — do not rename, merge, or invent modules; the wiki
+links these to module pages by exact name.
+"""
+
 CHAT_PROMPT = """\
 You are the Q&A agent for the internal code wiki of repository "{repo}".
 Answer the question using the wiki pages below as your primary source. Lead
@@ -455,20 +524,29 @@ def build_module_prompt(root: Path, mod: Module, cfg: dict) -> str:
                                         example=example,
                                         contents="".join(chunks))
 
+def extract_block(md: str, tag: str) -> str:
+    """Pull a delimited <!--TAG-->…<!--/TAG--> block, whitespace-collapsed."""
+    m = re.search(rf"<!--{tag}-->(.*?)<!--/{tag}-->", md, re.S)
+    return re.sub(r"\s+", " ", m.group(1)).strip() if m else ""
+
 def extract_summary(md: str) -> str:
-    m = re.search(r"<!--SUMMARY-->(.*?)<!--/SUMMARY-->", md, re.S)
-    if m:
-        return re.sub(r"\s+", " ", m.group(1)).strip()
+    s = extract_block(md, "SUMMARY")
+    if s:
+        return s
     for line in md.splitlines():
         line = line.strip()
         if line and not line.startswith("#"):
             return line[:300]
     return ""
 
+def extract_business(md: str) -> str:
+    return extract_block(md, "BUSINESS")
+
 MODULE_HEADINGS = (
     "## Architecture",
     "## Key flows",
     "## Key components",
+    "## Business logic",
     "## Infrastructure & dependencies",
     "## Gotchas & invariants",
 )
@@ -482,23 +560,39 @@ OVERVIEW_HEADINGS = (
     "## Where to start reading",
 )
 
+BUSINESS_HEADINGS = (
+    "## What the business does",
+    "## Domain model",
+    "## Core business rules",
+    "## Key business workflows",
+    "## Where the rules live",
+)
+
 def validate_page(md: str, *, module: Module | None = None,
-                  overview: bool = False,
+                  overview: bool = False, business: bool = False,
                   known_files: set[str] | None = None) -> None:
     """Reject incomplete model output before it can be marked fresh."""
-    kind = "overview" if overview else f"module {module.name!r}"
+    kind = ("business" if business else
+            "overview" if overview else f"module {module.name!r}")
     if not md.lstrip().startswith("# "):
         raise ValueError(f"{kind} page must start with a level-one heading")
     summary = extract_summary(md)
     if len(summary) < 20 or "<!--SUMMARY-->" not in md or "<!--/SUMMARY-->" not in md:
         raise ValueError(f"{kind} page is missing a substantive SUMMARY block")
-    required = OVERVIEW_HEADINGS if overview else MODULE_HEADINGS
+    required = (BUSINESS_HEADINGS if business else
+                OVERVIEW_HEADINGS if overview else MODULE_HEADINGS)
     missing = [heading for heading in required if heading not in md]
     if missing:
         raise ValueError(f"{kind} page is missing headings: {', '.join(missing)}")
     if not re.search(r"```mermaid\s*\n", md):
         raise ValueError(f"{kind} page must contain a Mermaid diagram")
     if module is not None:
+        biz = extract_business(md)
+        if (len(biz) < 20 or "<!--BUSINESS-->" not in md
+                or "<!--/BUSINESS-->" not in md):
+            raise ValueError(
+                f"module {module.name!r} page is missing a substantive "
+                "BUSINESS block")
         cited = set(re.findall(r"`([^`\n]+)`", md))
         if not cited.intersection(module.files):
             raise ValueError(
@@ -550,6 +644,7 @@ def generate(root: Path, cfg: dict, full: bool, quiet: bool) -> None:
             state["modules"][mod.name] = {
                 "hash": h, "page_id": mod.page_id,
                 "summary": extract_summary(md),
+                "business_summary": extract_business(md),
                 "files": mod.files, "generated_at": int(time.time()),
             }
             if not quiet:
@@ -586,6 +681,29 @@ def generate(root: Path, cfg: dict, full: bool, quiet: bool) -> None:
         print("  - overview skipped because one or more module pages failed",
               file=sys.stderr)
 
+    # Business-logic page: synthesized from the per-module BUSINESS blocks the
+    # same way the overview is synthesized from SUMMARY blocks.
+    business_path = wiki / "business.md"
+    need_business = bool(stale or removed or full or not business_path.exists())
+    if need_business and not errors:
+        summaries = "\n".join(
+            f"- **{name}**: {info.get('business_summary','(no business summary)')}"
+            for name, info in sorted(state["modules"].items()))
+        try:
+            md = call_llm(BUSINESS_PROMPT.format(repo=root.name,
+                                                 summaries=summaries), cfg, root)
+            validate_page(md, business=True)
+            business_path.write_text(md)
+            if not quiet:
+                print("  ✓ business")
+        except Exception as e:
+            errors.append(f"business: {e}")
+            if not quiet:
+                print(f"  ✗ business: {e}", file=sys.stderr)
+    elif need_business and errors and not quiet:
+        print("  - business skipped because one or more module pages failed",
+              file=sys.stderr)
+
     save_state(root, state)
     write_manifest(root, state, files)
     write_viewer(root)
@@ -598,6 +716,13 @@ def generate(root: Path, cfg: dict, full: bool, quiet: bool) -> None:
 def write_manifest(root: Path, state: dict, files: list[str]) -> None:
     pages = [{"id": "overview", "title": f"{root.name} — overview",
               "summary": "", "module": "(overview)"}]
+    # A readable, slash-free module label renders as a clean top-level nav link
+    # in the viewer, pinned just under the overview. Only list it once the page
+    # exists, so a manifest written before the page has no dead link.
+    if (root / WIKI_DIR / "wiki" / "business.md").exists():
+        pages.append({"id": "business",
+                      "title": f"{root.name} — business logic",
+                      "summary": "", "module": "Business logic"})
     for name, info in sorted(state["modules"].items()):
         pages.append({"id": info["page_id"], "title": name,
                       "summary": info.get("summary", ""),
@@ -634,6 +759,7 @@ def status(root: Path, cfg: dict) -> None:
 BYTES_PER_TOKEN = 4
 PAGE_OUTPUT_TOKENS = 1500       # ~400 words of prose + diagrams/tables/code
 OVERVIEW_OUTPUT_TOKENS = 1200
+BUSINESS_OUTPUT_TOKENS = 1200
 FALLBACK_SUMMARY_BYTES = 350    # for overview inputs not yet generated
 
 def approx_tokens(nbytes: int) -> int:
@@ -667,6 +793,13 @@ def estimate_overview_tokens(state: dict, modules: list[Module]) -> dict:
         nbytes += len(summary.encode()) or FALLBACK_SUMMARY_BYTES
     return {"input": approx_tokens(nbytes), "output": OVERVIEW_OUTPUT_TOKENS}
 
+def estimate_business_tokens(state: dict, modules: list[Module]) -> dict:
+    nbytes = len(BUSINESS_PROMPT.encode())
+    for mod in modules:
+        b = state["modules"].get(mod.name, {}).get("business_summary", "")
+        nbytes += len(b.encode()) or FALLBACK_SUMMARY_BYTES
+    return {"input": approx_tokens(nbytes), "output": BUSINESS_OUTPUT_TOKENS}
+
 def estimate_cmd(root: Path, cfg: dict, full: bool, as_json: bool) -> None:
     state = load_state(root)
     wiki = root / WIKI_DIR / "wiki"
@@ -683,17 +816,25 @@ def estimate_cmd(root: Path, cfg: dict, full: bool, as_json: bool) -> None:
     overview_stale = bool(stale or removed
                           or not (wiki / "overview.md").exists())
     overview = estimate_overview_tokens(state, modules) if overview_stale else None
-    total_in = sum(e["input"] for e in stale) + (overview["input"] if overview else 0)
-    total_out = sum(e["output"] for e in stale) + (overview["output"] if overview else 0)
+    business_stale = bool(stale or removed
+                          or not (wiki / "business.md").exists())
+    business = estimate_business_tokens(state, modules) if business_stale else None
+    total_in = (sum(e["input"] for e in stale)
+                + (overview["input"] if overview else 0)
+                + (business["input"] if business else 0))
+    total_out = (sum(e["output"] for e in stale)
+                 + (overview["output"] if overview else 0)
+                 + (business["output"] if business else 0))
     if as_json:
         print(json.dumps({
             "backend": cfg["backend"], "stale": stale, "overview": overview,
+            "business": business,
             "estimated_input_tokens": total_in,
             "estimated_output_tokens": total_out,
             "estimated_total_tokens": total_in + total_out,
         }, indent=1))
         return
-    if not stale and not overview_stale:
+    if not stale and not overview_stale and not business_stale:
         print("wiki is up to date — a run would make no LLM calls (0 tokens)")
         return
     for e in stale:
@@ -702,6 +843,9 @@ def estimate_cmd(root: Path, cfg: dict, full: bool, as_json: bool) -> None:
     if overview:
         print(f"  (overview)  ~{overview['input']:,} in + "
               f"~{overview['output']:,} out")
+    if business:
+        print(f"  (business)  ~{business['input']:,} in + "
+              f"~{business['output']:,} out")
     print(f"~{total_in + total_out:,} tokens total "
           f"(~{total_in:,} input + ~{total_out:,} output), "
           f"backend={cfg['backend']}")
@@ -769,11 +913,16 @@ def plan_cmd(root: Path, cfg: dict, full: bool) -> None:
             out["fresh"].append(mod.name)
     out["overview_stale"] = bool(
         out["stale"] or removed or not (wiki / "overview.md").exists())
+    out["business_stale"] = bool(
+        out["stale"] or removed or not (wiki / "business.md").exists())
     total = sum(e["estimated_tokens"]["input"] + e["estimated_tokens"]["output"]
                 for e in out["stale"])
     if out["overview_stale"]:
         ov = estimate_overview_tokens(state, modules)
         total += ov["input"] + ov["output"]
+    if out["business_stale"]:
+        bz = estimate_business_tokens(state, modules)
+        total += bz["input"] + bz["output"]
     out["estimated_total_tokens"] = total
     print(json.dumps(out, indent=1))
 
@@ -807,7 +956,8 @@ def commit_page(root: Path, cfg: dict, module: str, md: str,
     (wiki / f"{match.page_id}.md").write_text(md)
     state["modules"][module] = {
         "hash": current_hash, "page_id": match.page_id,
-        "summary": extract_summary(md), "files": match.files,
+        "summary": extract_summary(md),
+        "business_summary": extract_business(md), "files": match.files,
         "generated_at": int(time.time()),
     }
     prune_removed(root, state, modules)
@@ -855,6 +1005,46 @@ def commit_overview(root: Path, cfg: dict, md: str,
     write_manifest(root, state, list_files(root, cfg))
     write_viewer(root)
     print("committed overview.md")
+
+def business_prompt(root: Path) -> None:
+    cfg = load_config(root)
+    state = load_state(root)
+    modules = current_modules(root, cfg)
+    current = {m.name for m in modules}
+    active = {name: info for name, info in state["modules"].items()
+              if name in current}
+    if not active:
+        sys.exit("no module pages yet — commit module pages first")
+    stale = [m.name for m in modules
+             if active.get(m.name, {}).get("hash") != git_hash_of(root, m.files)]
+    if stale:
+        sys.exit("module pages are stale or missing — commit them first: "
+                 + ", ".join(stale))
+    summaries = "\n".join(
+        f"- **{name}**: {info.get('business_summary', '(no business summary)')}"
+        for name, info in sorted(active.items()))
+    print(BUSINESS_PROMPT.format(repo=root.name, summaries=summaries))
+
+def commit_business(root: Path, cfg: dict, md: str,
+                    expected_hash: str | None = None) -> None:
+    state = load_state(root)
+    modules = current_modules(root, cfg)
+    current_hash = module_snapshot_hash(root, modules)
+    if expected_hash is not None and current_hash != expected_hash:
+        sys.exit("repository changed after planning the business page — re-plan "
+                 f"(expected {expected_hash}, found {current_hash})")
+    try:
+        validate_page(md, business=True)
+    except ValueError as e:
+        sys.exit(f"invalid business page: {e}")
+    wiki = root / WIKI_DIR / "wiki"
+    wiki.mkdir(parents=True, exist_ok=True)
+    prune_removed(root, state, modules)
+    (wiki / "business.md").write_text(md)
+    save_state(root, state)
+    write_manifest(root, state, list_files(root, cfg))
+    write_viewer(root)
+    print("committed business.md")
 
 # --------------------------------------------------------------------------
 # Chat
@@ -1520,6 +1710,12 @@ def main() -> None:
     co.add_argument("--file")
     co.add_argument("--expected-hash",
                     help="reject the overview if repository content changed")
+    sub.add_parser("business-prompt",
+                   help="print the business-logic-page prompt")
+    cb = sub.add_parser("commit-business", help="store the business-logic page")
+    cb.add_argument("--file")
+    cb.add_argument("--expected-hash",
+                    help="reject the page if repository content changed")
     s = sub.add_parser("serve")
     s.add_argument("--port", type=int, default=8151)
     e = sub.add_parser("export", help="write a standalone, offline single-file wiki")
@@ -1558,6 +1754,10 @@ def main() -> None:
         overview_prompt(root)
     elif args.cmd == "commit-overview":
         commit_overview(root, cfg, read_page_input(args), args.expected_hash)
+    elif args.cmd == "business-prompt":
+        business_prompt(root)
+    elif args.cmd == "commit-business":
+        commit_business(root, cfg, read_page_input(args), args.expected_hash)
     elif args.cmd == "serve":
         serve(root, args.port)
     elif args.cmd == "export":

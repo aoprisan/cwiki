@@ -5,9 +5,9 @@ bundled `repowiki.py` engine:
 
 | Component | Invoke | What it does |
 |---|---|---|
-| `skills/wiki` | `/repowiki:wiki` or just ask ("document this repo", "update the wiki") | Plans stale modules, writes pages (parallel subagents on big repos), builds the overview + viewer |
+| `skills/wiki` | `/repowiki:wiki` or just ask ("document this repo", "update the wiki") | Plans stale modules, writes pages (parallel subagents on big repos), builds the overview, a repo-wide business-logic page, and the viewer |
 | `skills/wiki-context` | automatic | When you ask "how does X work?" and a wiki exists, Claude reads the relevant wiki pages first instead of grepping cold |
-| `skills/wiki/scripts/repowiki.py` | CLI | The full standalone tool: `init`, `plan`, `commit-page`, `generate`, `status`, `serve`, `chat`, `hook` |
+| `skills/wiki/scripts/repowiki.py` | CLI | The full standalone tool: `init`, `plan`, `commit-page`, `commit-overview`, `commit-business`, `generate`, `status`, `serve`, `chat`, `hook` |
 
 ## Why the plugin doesn't spawn `claude -p`
 
@@ -19,8 +19,9 @@ this purpose:
 - `repowiki plan` → JSON of stale/removed modules, snapshot hashes,
   overview status, and ready-made page prompts (deterministic: grouping,
   hashing)
-- `repowiki commit-page` / `commit-overview` → store a page, recompute the
-  module hash, rebuild manifest + viewer (deterministic: bookkeeping)
+- `repowiki commit-page` / `commit-overview` / `commit-business` → store a
+  page, recompute the module hash, rebuild manifest + viewer (deterministic:
+  bookkeeping)
 
 The in-session agent (or its parallel subagents) does the actual reading
 and writing — same division of labor as the standalone tool, minus the

@@ -46,9 +46,14 @@ The pipeline in `repowiki.py` is a straight line, and each stage is one function
    and the subprocess `claude -p` explores them itself with Read/Glob/Grep, so module size barely
    matters), `claude-context` (same CLI but file contents inlined, no tool use), `api` (direct Messages
    API, needs `ANTHROPIC_API_KEY`), `mock`. Modules generate in parallel via `ThreadPoolExecutor`.
-5. **Overview pass** — every page embeds a `<!--SUMMARY-->…<!--/SUMMARY-->` block. `extract_summary`
-   pulls it into `state.json`, and those summaries are the sole input to `OVERVIEW_PROMPT`. A page
-   without that block degrades the front page, so the prompts must keep demanding it.
+5. **Overview + business pass** — every module page embeds two machine-readable blocks:
+   `<!--SUMMARY-->…<!--/SUMMARY-->` (technical) and `<!--BUSINESS-->…<!--/BUSINESS-->` (domain rules,
+   inside its `## Business logic` section). `extract_summary`/`extract_business` (both over the shared
+   `extract_block`) pull them into `state.json` as `summary`/`business_summary`. Those summaries are the
+   sole input to `OVERVIEW_PROMPT`; the business summaries are the sole input to `BUSINESS_PROMPT`, which
+   synthesizes a second top-level page (`business.md`) exactly the way the overview is built. A module
+   page missing either block degrades a front page, so the prompts and `validate_page` keep demanding
+   both.
 6. **`write_manifest` + `write_viewer`** — `manifest.json` carries the page list *and* the full repo
    file list, which is how the viewer knows to turn a backticked path into a `/src/` source-browser
    link. `VIEWER_HTML` is a string constant rewritten on every commit; edit the constant, not the
@@ -70,24 +75,31 @@ stay escaped as `<`. Inlined library text is escaped for `</script`. And the `<s
 a page that still phones home. `vendor_js` verifies the cached bytes against the pinned SRI before
 inlining, because those bytes end up in a file the user mails to someone.
 
-State lives in `.repowiki/state.json` (`modules → {hash, page_id, summary, files, generated_at}`) and
-is the only thing standing between an incremental run and a full regeneration.
+State lives in `.repowiki/state.json`
+(`modules → {hash, page_id, summary, business_summary, files, generated_at}`) and is the only thing
+standing between an incremental run and a full regeneration.
 
 ### Two ways to drive generation
 
 - **Standalone**: `generate` shells out to `claude -p` per module.
-- **Plugin mode**: `plan` / `commit-page` / `overview-prompt` / `commit-overview` exist so an
-  *in-session* Claude Code agent is the generation engine instead. `plan` emits stale modules with
-  ready-made prompts as JSON; the agent writes each page and hands it back to `commit-page`, which does
-  the identical hashing/state/manifest/viewer bookkeeping. These commands must stay behaviorally
-  identical to the `generate` path — the two share `git_hash_of`, `extract_summary`, `write_manifest`,
-  and `write_viewer` for exactly that reason. Never nest `claude -p` inside a Claude Code session.
+- **Plugin mode**: `plan` / `commit-page` / `overview-prompt` / `commit-overview` /
+  `business-prompt` / `commit-business` exist so an *in-session* Claude Code agent is the generation
+  engine instead. `plan` emits stale modules with ready-made prompts as JSON (plus `overview_stale`
+  and `business_stale` flags); the agent writes each page and hands it back to `commit-page` /
+  `commit-overview` / `commit-business`, which do the identical hashing/state/manifest/viewer
+  bookkeeping. These commands must stay behaviorally identical to the `generate` path — the two share
+  `git_hash_of`, `extract_summary`, `extract_business`, `write_manifest`, and `write_viewer` for
+  exactly that reason. The business page is a second synthesized front-page-like page and must stay in
+  lockstep with the overview across both paths. Never nest `claude -p` inside a Claude Code session.
 
-The prompt constants (`MODULE_PROMPT_AGENT`, `MODULE_PROMPT_CONTEXT`, `OVERVIEW_PROMPT`, `CHAT_PROMPT`)
-are the real product surface. `MODULE_PROMPT_CONTEXT` is derived from `MODULE_PROMPT_AGENT` by a
-literal `.replace()` on an exact substring — editing that sentence in the agent prompt silently breaks
-the derivation, and `plan_cmd` also formats `MODULE_PROMPT_AGENT` directly, so any change to its
-placeholders (`{name}`, `{filelist}`, `{example}`) has to hold in three places.
+The prompt constants (`MODULE_PROMPT_AGENT`, `MODULE_PROMPT_CONTEXT`, `OVERVIEW_PROMPT`,
+`BUSINESS_PROMPT`, `CHAT_PROMPT`) are the real product surface. `MODULE_PROMPT_CONTEXT` is derived from
+`MODULE_PROMPT_AGENT` by a literal `.replace()` on an exact substring — editing that sentence in the
+agent prompt silently breaks the derivation, and `plan_cmd` also formats `MODULE_PROMPT_AGENT`
+directly, so any change to its placeholders (`{name}`, `{filelist}`, `{example}`) has to hold in three
+places. The module page's required H2s live in `MODULE_HEADINGS` (including `## Business logic`), the
+front page's in `OVERVIEW_HEADINGS`, and the business page's in `BUSINESS_HEADINGS`; `validate_page`
+enforces whichever set applies, plus the `<!--SUMMARY-->`/`<!--BUSINESS-->` blocks.
 
 ## The plugin
 
